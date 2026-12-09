@@ -2,42 +2,20 @@
 
 import json
 import time
-from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Tuple
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 from urllib.request import Request, urlopen
 
+from core.errors import AuthKeyExpiredError, FetchError
+from core.models import AccountData, FetchResult, GachaRecord
+from games.genshin.config import GACHA_POOLS
 
-# 官方抽卡接口的卡池类型（301 会自动包含双角色池 400 的记录）
-GACHA_POOLS: Tuple[Tuple[str, str], ...] = (
-    ("301", "角色活动祈愿"),
-    ("302", "武器活动祈愿"),
-    ("200", "常驻祈愿"),
-    ("500", "集录祈愿"),
-    ("100", "新手祈愿"),
-)
 
 PAGE_SIZE = 20
 REQUEST_INTERVAL_SEC = 0.35
 RATE_LIMIT_RETRY_SEC = 1.5
 MAX_RETRIES = 3
-
-
-class FetchError(RuntimeError):
-    """拉取抽卡记录失败的基础异常。"""
-
-
-class AuthKeyExpiredError(FetchError):
-    """抽卡链接中的 authkey 已过期或无效。"""
-
-
-@dataclass
-class FetchResult:
-    uid: str
-    lang: str = "zh-cn"
-    timezone: int = 8
-    records: List[Dict[str, str]] = field(default_factory=list)
 
 
 def _build_api_url(base_url: str, gacha_type: str, page: int, end_id: str, size: int = PAGE_SIZE) -> str:
@@ -83,7 +61,6 @@ def _request_json(url: str, timeout: float = 15.0) -> Dict:
         if retcode == -100:
             raise AuthKeyExpiredError("抽卡链接无效（authkey error），请检查链接是否完整。")
         if retcode == -110:
-            # 官方接口频率限制，退避后重试
             if attempt < MAX_RETRIES:
                 time.sleep(RATE_LIMIT_RETRY_SEC * attempt)
                 continue
@@ -115,9 +92,38 @@ def pick_valid_url(candidates: List[Tuple[str, str]]) -> Tuple[str, str]:
     raise FetchError(f"未找到可用的抽卡记录链接: {last_error}")
 
 
+def probe_uid(valid_url: str) -> str:
+    """用 1 条轻量请求快速探测当前链接对应的 UID，以便增量拉取前读取本地水位。"""
+    for pool_type in ("301", "200", "302", "500", "100"):
+        api_url = _build_api_url(valid_url, gacha_type=pool_type, page=1, end_id="0", size=1)
+        try:
+            payload = _request_json(api_url)
+            items = (payload.get("data") or {}).get("list") or []
+            if items:
+                uid = str(items[0].get("uid", "")).strip()
+                if uid:
+                    return uid
+        except FetchError:
+            break
+    return ""
+
+
 def _to_uigf_gacha_type(gacha_type: str) -> str:
     """按 UIGF 规范将角色活动祈愿-2 (400) 归并到 301。"""
     return "301" if gacha_type == "400" else gacha_type
+
+
+def get_latest_ids_by_pool(account: Optional[AccountData]) -> Dict[str, int]:
+    """返回本地账号各 pool_type 卡池的最大记录 id，供增量拉取早停使用。"""
+    if not account:
+        return {}
+    latest: Dict[str, int] = {}
+    for rec in account.records:
+        if rec.pool_type and rec.record_id.isdigit():
+            rec_id = int(rec.record_id)
+            if rec_id > latest.get(rec.pool_type, 0):
+                latest[rec.pool_type] = rec_id
+    return latest
 
 
 def fetch_all_pools(
@@ -126,21 +132,14 @@ def fetch_all_pools(
     incremental: bool = True,
     progress_callback: Optional[Callable[[str], None]] = None,
 ) -> FetchResult:
-    """分页拉取所有卡池的抽卡记录。
-
-    Args:
-        base_url: 有效的 getGachaLog 链接。
-        latest_ids_by_pool: 本地各 uigf_gacha_type 已有的最大记录 id，用于增量提前停止。
-        incremental: 是否启用增量早停。
-        progress_callback: 进度文案回调（可选）。
-    """
+    """分页拉取所有卡池的抽卡记录。"""
     latest_ids_by_pool = latest_ids_by_pool or {}
     parsed_qs = dict(parse_qsl(urlparse(base_url).query))
     lang = parsed_qs.get("lang", "zh-cn")
 
     uid = ""
     timezone = 8
-    all_records: List[Dict[str, str]] = []
+    all_records: List[GachaRecord] = []
 
     for pool_type, pool_name in GACHA_POOLS:
         stop_id = latest_ids_by_pool.get(pool_type, 0) if incremental else 0
@@ -183,17 +182,17 @@ def fetch_all_pools(
 
                 raw_gacha_type = str(item.get("gacha_type", pool_type))
                 all_records.append(
-                    {
-                        "uigf_gacha_type": _to_uigf_gacha_type(raw_gacha_type),
-                        "gacha_type": raw_gacha_type,
-                        "item_id": str(item.get("item_id", "")),
-                        "count": str(item.get("count", "1")),
-                        "time": str(item.get("time", "")),
-                        "name": str(item.get("name", "")),
-                        "item_type": str(item.get("item_type", "")),
-                        "rank_type": str(item.get("rank_type", "")),
-                        "id": item_id_str,
-                    }
+                    GachaRecord(
+                        record_id=item_id_str,
+                        pool_type=_to_uigf_gacha_type(raw_gacha_type),
+                        raw_pool_type=raw_gacha_type,
+                        time=str(item.get("time", "")),
+                        name=str(item.get("name", "")),
+                        item_type=str(item.get("item_type", "")),
+                        rank_type=str(item.get("rank_type", "")),
+                        item_id=str(item.get("item_id", "")),
+                        count=str(item.get("count", "1")),
+                    )
                 )
                 pool_fetched += 1
 

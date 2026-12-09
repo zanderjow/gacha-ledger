@@ -4,14 +4,16 @@
 1. 读取 %USERPROFILE%\\AppData\\LocalLow\\miHoYo\\原神\\output_log.txt（或国际服日志），
    解析出游戏数据目录（YuanShen_Data / GenshinImpact_Data）。
 2. 在 <游戏数据目录>\\webCaches\\<最新版本号>\\Cache\\Cache_Data\\data_2 中，
-   复制临时副本绕过游戏运行时的文件占用锁，提取最新的抽卡历史 API 链接。
+   通过共享模式读取绕过游戏运行时的文件占用锁，提取最新的抽卡历史 API 链接。
 """
 
 import os
 import re
 from pathlib import Path
 from typing import List, Optional, Tuple
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import parse_qs, urlparse
+
+from core.errors import UrlFindError
 
 
 # 支持国服与国际服的日志路径与数据目录名
@@ -20,9 +22,7 @@ LOG_CANDIDATES: Tuple[Tuple[str, str, str], ...] = (
     ("国际服", r"AppData\LocalLow\miHoYo\Genshin Impact\output_log.txt", "GenshinImpact_Data"),
 )
 
-# 匹配日志中的游戏数据目录路径，例如：
-# Warmup file C:/Program Files/Genshin Impact/Genshin Impact Game/YuanShen_Data/...
-# Loading player data from D:/Games/Genshin Impact/YuanShen_Data/data.unity3d
+# 匹配日志中的游戏数据目录路径
 _DATA_DIR_PATTERN = re.compile(
     r"([A-Za-z]:[/\\][^:\r\n\"'<>|]*?(?:YuanShen_Data|GenshinImpact_Data))",
     re.IGNORECASE,
@@ -32,10 +32,6 @@ _DATA_DIR_PATTERN = re.compile(
 _GACHA_URL_PATTERN = re.compile(
     rb"https://[^\x00-\x20\"'<>]+?gacha_info/api/getGachaLog\?[^\x00-\x20\"'<>]+"
 )
-
-
-class UrlFindError(RuntimeError):
-    """获取抽卡记录链接失败时抛出的异常。"""
 
 
 def _parse_version_tuple(name: str) -> Tuple[int, ...]:
@@ -77,7 +73,6 @@ def find_latest_cache_file(game_data_dir: Path) -> Optional[Path]:
     if not web_caches_dir.is_dir():
         return None
 
-    # 优先按版本号目录倒序查找，兼容直接在 webCaches/Cache 下的老结构
     candidates: List[Tuple[Tuple[int, ...], Path]] = []
     for entry in web_caches_dir.iterdir():
         if not entry.is_dir():
@@ -100,7 +95,6 @@ def find_latest_cache_file(game_data_dir: Path) -> Optional[Path]:
 def normalize_gacha_url(raw_url: str) -> Optional[str]:
     """清洗并校验抽卡记录 URL，确保包含必要参数 authkey。"""
     url = raw_url.strip().strip("\"'")
-    # 去掉末尾可能附带的无关字符或片段
     if "#" in url:
         url = url.split("#", 1)[0]
 
@@ -195,7 +189,6 @@ def extract_urls_from_cache_file(cache_file: Path) -> List[str]:
             "提示：如果游戏仍独占锁定该文件，可先关闭游戏内的【历史记录】窗口（或先退出游戏）再重试，缓存不会丢失。"
         ) from exc
 
-    # Chrome/CEF 磁盘缓存条目通常以 b"1/0/" 分隔，按出现顺序越靠后越新
     raw_matches: List[str] = []
     for chunk in raw_bytes.split(b"1/0/"):
         if b"getGachaLog" not in chunk:
@@ -209,7 +202,6 @@ def extract_urls_from_cache_file(cache_file: Path) -> List[str]:
             if normalized:
                 raw_matches.append(normalized)
 
-    # 倒序去重，保证最新的链接排在最前面
     deduped: List[str] = []
     seen: set = set()
     for url in reversed(raw_matches):
@@ -224,7 +216,6 @@ def find_gacha_urls_windows(custom_data_dir: Optional[str] = None) -> List[Tuple
     data_dirs: List[Tuple[str, Path]] = []
     if custom_data_dir:
         p = Path(custom_data_dir.strip().strip("\"'"))
-        # 兼容用户直接传游戏根目录或 YuanShen_Data 目录
         if (p / "YuanShen_Data").is_dir():
             p = p / "YuanShen_Data"
         elif (p / "GenshinImpact_Data").is_dir():

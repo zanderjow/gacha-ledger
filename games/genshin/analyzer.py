@@ -1,9 +1,11 @@
-"""真实抽卡记录分析器：复用 models 与 GachaStatsEngine，支持校准与全卡池统计。"""
+"""原神抽卡记录分析器：复用 GachaStatsEngine，支持本地校准与全卡池统计。"""
 
 from collections import Counter, defaultdict
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from calibration import (
+from core.models import AccountData, GachaRecord, GoldRecord, Pool, PoolState
+from core.stats_engine import GachaStatsEngine
+from games.genshin.calibration import (
     AccountCalibration,
     CharacterCalibration,
     StandardCalibration,
@@ -13,62 +15,27 @@ from calibration import (
     WEAPON_OUTCOME_WIN,
     WeaponCalibration,
 )
-from models import Game, GoldRecord, Pool, PoolState, get_pool_config
-from stats_engine import GachaStatsEngine
+from games.genshin.config import (
+    COST_PER_PULL,
+    CURRENCY_NAME,
+    GENSHIN_POOL_CONFIG_MAP,
+    POOL_DISPLAY_NAMES,
+    STANDARD_CHAR_CANONICAL,
+    STANDARD_CHAR_TOTAL,
+    STANDARD_CHAR_UP_WINDOWS,
+    STANDARD_WEAPON_CANONICAL,
+    STANDARD_WEAPON_TOTAL,
+)
 
-
-# 原神常驻五星角色（含简中与英文名，以及规范中文名映射便于图鉴去重）
-STANDARD_CHAR_CANONICAL: Dict[str, str] = {
-    "琴": "琴", "Jean": "琴",
-    "迪卢克": "迪卢克", "Diluc": "迪卢克",
-    "七七": "七七", "Qiqi": "七七",
-    "莫娜": "莫娜", "Mona": "莫娜",
-    "刻晴": "刻晴", "Keqing": "刻晴",
-    "提纳里": "提纳里", "Tighnari": "提纳里",
-    "迪希雅": "迪希雅", "Dehya": "迪希雅",
-    "梦见月瑞希": "梦见月瑞希", "Yumemizuki Mizuki": "梦见月瑞希",
-}
-STANDARD_CHAR_TOTAL = len(set(STANDARD_CHAR_CANONICAL.values()))
-
-# 常驻五星角色曾经作为当期 UP 的历史时间窗（在这些时间段内抽出不算歪）
-STANDARD_CHAR_UP_WINDOWS: Dict[str, Tuple[str, str]] = {
-    "刻晴": ("2021-02-17 18:00:00", "2021-03-02 15:59:59"),
-    "提纳里": ("2022-08-24 06:00:00", "2022-09-09 17:59:59"),
-    "迪希雅": ("2023-03-01 06:00:00", "2023-03-21 17:59:59"),
-    "梦见月瑞希": ("2025-02-12 06:00:00", "2025-03-04 17:59:59"),
-}
-
-# 原神常驻五星武器（共 10 把）
-STANDARD_WEAPON_CANONICAL: Dict[str, str] = {
-    "阿莫斯之弓": "阿莫斯之弓", "Amos' Bow": "阿莫斯之弓",
-    "天空之翼": "天空之翼", "Skyward Harp": "天空之翼",
-    "四风原典": "四风原典", "Lost Prayer to the Sacred Winds": "四风原典",
-    "天空之卷": "天空之卷", "Skyward Atlas": "天空之卷",
-    "和璞鸢": "和璞鸢", "Primordial Jade Winged-Spear": "和璞鸢",
-    "天空之脊": "天空之脊", "Skyward Spine": "天空之脊",
-    "狼的末路": "狼的末路", "Wolf's Gravestone": "狼的末路",
-    "天空之傲": "天空之傲", "Skyward Pride": "天空之傲",
-    "风鹰剑": "风鹰剑", "Aquila Favonia": "风鹰剑",
-    "天空之刃": "天空之刃", "Skyward Blade": "天空之刃",
-}
-STANDARD_WEAPON_TOTAL = len(set(STANDARD_WEAPON_CANONICAL.values()))
-
-POOL_DISPLAY_NAMES: Dict[str, str] = {
-    "301": "角色活动祈愿",
-    "302": "武器活动祈愿",
-    "200": "常驻祈愿",
-    "500": "集录祈愿",
-    "100": "新手祈愿",
-}
 
 _CHAR_ITEM_TYPES: Set[str] = {"角色", "Character"}
 
 
-def _is_character_item(rec: Dict[str, str]) -> bool:
-    item_type = str(rec.get("item_type", "")).strip()
+def _is_character_item(rec: GachaRecord) -> bool:
+    item_type = rec.item_type.strip()
     if item_type:
         return item_type in _CHAR_ITEM_TYPES
-    return rec.get("name", "") in STANDARD_CHAR_CANONICAL
+    return rec.name in STANDARD_CHAR_CANONICAL
 
 
 def _is_standard_character_loss(name: str, pull_time: str) -> bool:
@@ -88,23 +55,29 @@ def _short_date(pull_time: str) -> str:
     return pull_time[:10] if len(pull_time) >= 10 else pull_time
 
 
-def group_records_by_pool(records: List[Dict[str, str]]) -> Dict[str, List[Dict[str, str]]]:
-    """按 uigf_gacha_type 分组，并保证组内按 id 升序（从最早到最新）。"""
-    grouped: Dict[str, List[Dict[str, str]]] = defaultdict(list)
+def _record_sort_key(rec: GachaRecord) -> Tuple[int, int, str]:
+    if rec.record_id.isdigit():
+        return (0, int(rec.record_id), rec.record_id)
+    return (1, 0, rec.record_id)
+
+
+def group_records_by_pool(records: List[GachaRecord]) -> Dict[str, List[GachaRecord]]:
+    """按 pool_type 分组，并保证组内按 record_id 升序（从最早到最新）。"""
+    grouped: Dict[str, List[GachaRecord]] = defaultdict(list)
     for rec in records:
-        pool_type = str(rec.get("uigf_gacha_type") or rec.get("gacha_type") or "")
+        pool_type = rec.pool_type or rec.raw_pool_type
         if pool_type == "400":
             pool_type = "301"
         if pool_type:
             grouped[pool_type].append(rec)
 
     for pool_type in grouped:
-        grouped[pool_type].sort(key=lambda r: int(r["id"]))
+        grouped[pool_type].sort(key=_record_sort_key)
     return grouped
 
 
 def list_character_small_pity_wins(
-    records: List[Dict[str, str]],
+    records: List[GachaRecord],
     initial_pity: int = 0,
     initial_guaranteed: bool = False,
 ) -> List[Dict[str, Any]]:
@@ -115,10 +88,10 @@ def list_character_small_pity_wins(
 
     for rec in records:
         pity += 1
-        if str(rec.get("rank_type", "")) != "5":
+        if rec.rank_type != "5":
             continue
-        name = rec.get("name", "未知五星")
-        pull_time = rec.get("time", "")
+        name = rec.name or "未知五星"
+        pull_time = rec.time
         if guaranteed:
             guaranteed = False
         elif _is_standard_character_loss(name, pull_time):
@@ -126,7 +99,7 @@ def list_character_small_pity_wins(
         else:
             candidates.append(
                 {
-                    "id": str(rec.get("id", "")),
+                    "id": rec.record_id,
                     "name": name,
                     "date": _short_date(pull_time),
                     "pity_used": pity,
@@ -136,20 +109,20 @@ def list_character_small_pity_wins(
     return candidates
 
 
-def list_weapon_golds(records: List[Dict[str, str]], initial_pity: int = 0) -> List[Dict[str, Any]]:
+def list_weapon_golds(records: List[GachaRecord], initial_pity: int = 0) -> List[Dict[str, Any]]:
     """按时间顺序列出武器池所有五星出金（供定轨校准向导使用）。"""
     pity = initial_pity
     golds: List[Dict[str, Any]] = []
     for rec in records:
         pity += 1
-        if str(rec.get("rank_type", "")) != "5":
+        if rec.rank_type != "5":
             continue
-        name = rec.get("name", "未知五星")
+        name = rec.name or "未知五星"
         golds.append(
             {
-                "id": str(rec.get("id", "")),
+                "id": rec.record_id,
                 "name": name,
-                "date": _short_date(rec.get("time", "")),
+                "date": _short_date(rec.time),
                 "pity_used": pity,
                 "is_standard": name in STANDARD_WEAPON_CANONICAL,
             }
@@ -158,8 +131,8 @@ def list_weapon_golds(records: List[Dict[str, str]], initial_pity: int = 0) -> L
     return golds
 
 
-def _build_character_pool_state(
-    records: List[Dict[str, str]],
+def build_character_pool_state(
+    records: List[GachaRecord],
     cal: Optional[CharacterCalibration] = None,
 ) -> PoolState:
     """将角色活动池真实记录（结合可选校准配置）转换为 PoolState。"""
@@ -176,12 +149,12 @@ def _build_character_pool_state(
     for rec in records:
         state.pity += 1
         state.total_pulls += 1
-        if str(rec.get("rank_type", "")) != "5":
+        if rec.rank_type != "5":
             continue
 
-        rec_id = str(rec.get("id", ""))
-        name = rec.get("name", "未知五星")
-        pull_time = rec.get("time", "")
+        rec_id = rec.record_id
+        name = rec.name or "未知五星"
+        pull_time = rec.time
         date_tag = _short_date(pull_time)
 
         if state.guaranteed:
@@ -231,8 +204,8 @@ def _build_character_pool_state(
     return state
 
 
-def _build_weapon_pool_state(
-    records: List[Dict[str, str]],
+def build_weapon_pool_state(
+    records: List[GachaRecord],
     cal: WeaponCalibration,
 ) -> Tuple[PoolState, bool]:
     """结合武器池定轨校准配置构建 PoolState，返回 (state, 是否所有出金均已完成定轨归属)。"""
@@ -246,17 +219,16 @@ def _build_weapon_pool_state(
     for rec in records:
         state.pity += 1
         state.total_pulls += 1
-        if str(rec.get("rank_type", "")) != "5":
+        if rec.rank_type != "5":
             continue
 
-        rec_id = str(rec.get("id", ""))
-        name = rec.get("name", "未知五星")
-        date_tag = _short_date(rec.get("time", ""))
+        rec_id = rec.record_id
+        name = rec.name or "未知五星"
+        date_tag = _short_date(rec.time)
         is_std = name in STANDARD_WEAPON_CANONICAL
         outcome = cal.gold_outcomes.get(rec_id)
 
         if state.guaranteed:
-            # 命定值已满 1/1，必出定轨
             record = GoldRecord(
                 pity_used=state.pity,
                 is_up=True,
@@ -280,7 +252,6 @@ def _build_weapon_pool_state(
             )
             state.guaranteed = True
         elif outcome == WEAPON_OUTCOME_LOSS_STD or (outcome is None and is_std):
-            # 常驻武器不可能成为定轨目标，自动归类为歪常驻
             record = GoldRecord(
                 pity_used=state.pity,
                 is_up=False,
@@ -314,13 +285,13 @@ def _build_weapon_pool_state(
 def _print_weapon_or_chronicled_report(
     engine: GachaStatsEngine,
     title: str,
-    records: List[Dict[str, str]],
+    records: List[GachaRecord],
     pool_enum: Pool,
     initial_pity: int = 0,
     mark_standard_weapon: bool = False,
 ) -> None:
     """输出未校准武器池 / 集录池报告（按单金概率精确评级）。"""
-    config = get_pool_config(Game.GENSHIN, pool_enum)
+    config = GENSHIN_POOL_CONFIG_MAP[pool_enum]
     expected_gold = engine.get_expected_pulls(config)
     total = len(records) + initial_pity
 
@@ -334,9 +305,9 @@ def _print_weapon_or_chronicled_report(
     golds: List[Tuple[int, str]] = []
     for rec in records:
         pity += 1
-        if str(rec.get("rank_type", "")) == "5":
-            name = rec.get("name", "未知五星")
-            date_tag = _short_date(rec.get("time", ""))
+        if rec.rank_type == "5":
+            name = rec.name or "未知五星"
+            date_tag = _short_date(rec.time)
             tag = ""
             if mark_standard_weapon:
                 tag = " [常驻]" if name in STANDARD_WEAPON_CANONICAL else " [限定]"
@@ -376,12 +347,12 @@ def _print_weapon_or_chronicled_report(
 
 def print_standard_pool_report(
     engine: GachaStatsEngine,
-    records: List[Dict[str, str]],
+    records: List[GachaRecord],
     cal: Optional[StandardCalibration] = None,
 ) -> None:
     """常驻池（200）专属统计报告：单金欧非评级 + 角色/武器分布 + 图鉴进度 + 四星简报。"""
     cal = cal or StandardCalibration()
-    config = get_pool_config(Game.GENSHIN, Pool.STANDARD)
+    config = GENSHIN_POOL_CONFIG_MAP[Pool.STANDARD]
     expected_gold = engine.get_expected_pulls(config)
     total = len(records) + cal.initial_pity
     cal_tag = " [已校准]" if cal.configured else ""
@@ -399,7 +370,7 @@ def print_standard_pool_report(
 
     for rec in records:
         pity += 1
-        rank = str(rec.get("rank_type", ""))
+        rank = rec.rank_type
         is_char = _is_character_item(rec)
         if rank == "4":
             if is_char:
@@ -407,8 +378,8 @@ def print_standard_pool_report(
             else:
                 four_star_weapons += 1
         elif rank == "5":
-            name = rec.get("name", "未知五星")
-            date_tag = _short_date(rec.get("time", ""))
+            name = rec.name or "未知五星"
+            date_tag = _short_date(rec.time)
             golds.append((pity, name, is_char, date_tag))
             pity = 0
 
@@ -483,22 +454,22 @@ def print_standard_pool_report(
 
 
 def print_account_report(
-    account: Dict[str, Any],
+    account: AccountData,
     calibration: Optional[AccountCalibration] = None,
     pool_filter: str = "all",
 ) -> None:
     """打印指定账号的全量或单池抽卡分析报告（自动应用本地校准配置）。"""
-    uid = str(account.get("uid", "未知"))
+    uid = account.uid or "未知"
     cal = calibration or AccountCalibration(uid=uid)
-    records: List[Dict[str, str]] = account.get("list", [])
+    records = account.records
     grouped = group_records_by_pool(records)
 
     total_all = len(records)
-    primogems = total_all * 160
+    currency_total = total_all * COST_PER_PULL
     time_range = "暂无"
     if records:
-        sorted_all = sorted(records, key=lambda r: int(r["id"]))
-        time_range = f"{_short_date(sorted_all[0].get('time', ''))} ~ {_short_date(sorted_all[-1].get('time', ''))}"
+        sorted_all = sorted(records, key=_record_sort_key)
+        time_range = f"{_short_date(sorted_all[0].time)} ~ {_short_date(sorted_all[-1].time)}"
 
     cal_flags = []
     if cal.character.configured:
@@ -512,7 +483,7 @@ def print_account_report(
     print("\n" + "=" * 62)
     print(f"  原神账号抽卡总览  |  UID: {uid}")
     print(f"  记录时间跨度: {time_range}")
-    print(f"  本地记录抽数: {total_all} 抽  (约合 {primogems:,} 原石)")
+    print(f"  本地记录抽数: {total_all} 抽  (约合 {currency_total:,} {CURRENCY_NAME})")
     print(f"  已启用校准项: {cal_summary}")
     print("-" * 62)
 
@@ -525,10 +496,10 @@ def print_account_report(
         pool_recs = grouped.get(pool_code, [])
         if not pool_recs and pool_code in ("500", "100"):
             continue
-        five_stars = sum(1 for r in pool_recs if str(r.get("rank_type", "")) == "5")
+        five_stars = sum(1 for r in pool_recs if r.rank_type == "5")
         pity = 0
         for r in reversed(pool_recs):
-            if str(r.get("rank_type", "")) == "5":
+            if r.rank_type == "5":
                 break
             pity += 1
         if five_stars == 0:
@@ -543,8 +514,8 @@ def print_account_report(
 
     # 1. 角色活动祈愿（301 + 400）
     if pool_filter in ("all", "301") and (grouped.get("301") or cal.character.initial_pity > 0):
-        char_cfg = get_pool_config(Game.GENSHIN, Pool.CHARACTER)
-        char_state = _build_character_pool_state(grouped.get("301", []), cal.character)
+        char_cfg = GENSHIN_POOL_CONFIG_MAP[Pool.CHARACTER]
+        char_state = build_character_pool_state(grouped.get("301", []), cal.character)
         title = "原神 - 角色活动祈愿 (301/400)" + (" [已校准]" if cal.character.configured else "")
         engine.render_pool_stats(
             char_cfg,
@@ -557,8 +528,8 @@ def print_account_report(
     if pool_filter in ("all", "302") and (grouped.get("302") or cal.weapon.initial_pity > 0):
         weapon_recs = grouped.get("302", [])
         if cal.weapon.configured:
-            weapon_cfg = get_pool_config(Game.GENSHIN, Pool.WEAPON)
-            weapon_state, all_resolved = _build_weapon_pool_state(weapon_recs, cal.weapon)
+            weapon_cfg = GENSHIN_POOL_CONFIG_MAP[Pool.WEAPON]
+            weapon_state, all_resolved = build_weapon_pool_state(weapon_recs, cal.weapon)
             if all_resolved:
                 engine.render_pool_stats(
                     weapon_cfg,

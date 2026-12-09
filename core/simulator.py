@@ -1,15 +1,14 @@
-"""抽卡模拟器（支持单抽/十连与大抽数批量模拟，复用 models 与 stats_engine）。"""
+"""通用抽卡模拟器（支持单抽/十连与大抽数批量模拟，动态读取已注册游戏配置）。"""
 
 import math
 import random
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
-from models import (
+from core.adapter import get_adapter, get_pool_config
+from core.models import (
     Action,
     BatchSimSummary,
-    GAME_NAMES,
-    Game,
     GoldRecord,
     POOL_NAMES,
     PULL_COUNTS,
@@ -17,9 +16,8 @@ from models import (
     PoolConfig,
     PoolState,
     PullResult,
-    get_pool_config,
 )
-from stats_engine import GachaStatsEngine
+from core.stats_engine import GachaStatsEngine
 
 
 MAX_BATCH_PULLS = 10_000_000
@@ -64,20 +62,22 @@ def parse_pull_count(raw: str, max_pulls: int = MAX_BATCH_PULLS) -> int:
 
 
 class GachaSimulator:
-    """职责单一的抽卡状态机模拟器。"""
+    """职责单一的通用抽卡状态机模拟器。"""
 
     def __init__(
         self,
         rng: Optional[random.Random] = None,
         stats_engine: Optional[GachaStatsEngine] = None,
+        config_resolver: Optional[Callable[[str, Pool], PoolConfig]] = None,
     ) -> None:
         # 单抽/十连默认使用操作系统硬件熵源；测试时可传入 random.Random(seed) 保证可复现
         self.rng = rng if rng is not None else random.SystemRandom()
         self.stats = stats_engine if stats_engine is not None else GachaStatsEngine()
-        self.states: Dict[Tuple[Game, Pool], PoolState] = {}
+        self._resolve_config = config_resolver if config_resolver is not None else get_pool_config
+        self.states: Dict[Tuple[str, Pool], PoolState] = {}
 
-    def get_state(self, game: Game, pool: Pool) -> PoolState:
-        key = (game, pool)
+    def get_state(self, game_id: str, pool: Pool) -> PoolState:
+        key = (game_id, pool)
         if key not in self.states:
             self.states[key] = PoolState()
         return self.states[key]
@@ -111,11 +111,27 @@ class GachaSimulator:
         return False, True, False, "歪", "歪（常驻）"
 
     @staticmethod
+    def _resolve_fifty_fifty_gold(
+        state: PoolState,
+        rng: random.Random,
+    ) -> Tuple[bool, bool, bool, str, str]:
+        """推进纯 50/50 大小保底出金状态机。"""
+        if state.guaranteed:
+            state.guaranteed = False
+            return True, False, False, "不歪（大保底）", "不歪（大保底）"
+
+        if rng.random() < 0.50:
+            return True, True, False, "不歪（小保底）", "不歪（小保底）"
+
+        state.guaranteed = True
+        return False, True, False, "歪（常驻）", "歪（常驻）"
+
+    @staticmethod
     def _resolve_genshin_weapon_gold(
         state: PoolState,
         rng: random.Random,
     ) -> Tuple[bool, bool, bool, str, str]:
-        """推进原神武器池出金状态机，返回 (is_up, was_small_pity, radiance, outcome_text, label)。"""
+        """推进原神武器池出金状态机。"""
         if state.guaranteed:
             state.guaranteed = False
             return True, False, False, "不歪（命定值满 1/1 必出定轨）", "不歪（满定轨）"
@@ -138,14 +154,16 @@ class GachaSimulator:
     ) -> Tuple[bool, bool, bool, str, str]:
         if config.pity_mechanism == "genshin_char":
             return self._resolve_genshin_char_gold(state, rng)
+        if config.pity_mechanism == "fifty_fifty":
+            return self._resolve_fifty_fifty_gold(state, rng)
         if config.pity_mechanism == "genshin_weapon":
             return self._resolve_genshin_weapon_gold(state, rng)
         return True, False, False, "", "五星出金"
 
-    def pull(self, game: Game, pool: Pool, count: int) -> PullResult:
+    def pull(self, game_id: str, pool: Pool, count: int) -> PullResult:
         """执行指定抽数的模拟抽卡，返回结构化 PullResult。"""
-        config = get_pool_config(game, pool)
-        state = self.get_state(game, pool)
+        config = self._resolve_config(game_id, pool)
+        state = self.get_state(game_id, pool)
         gold_records: List[GoldRecord] = []
 
         for step in range(1, count + 1):
@@ -174,7 +192,7 @@ class GachaSimulator:
             state.pity = 0
 
         return PullResult(
-            game=game,
+            game_id=game_id,
             pool=pool,
             gold_records=gold_records,
             remaining_pity=state.pity,
@@ -182,7 +200,7 @@ class GachaSimulator:
 
     def simulate_batch(
         self,
-        game: Game,
+        game_id: str,
         pool: Pool,
         count: int,
         rng: Optional[random.Random] = None,
@@ -191,7 +209,7 @@ class GachaSimulator:
         if count <= 0 or count > MAX_BATCH_PULLS:
             raise ValueError(f"批量模拟抽数需在 1 ~ {MAX_BATCH_PULLS:,} 之间。")
 
-        config = get_pool_config(game, pool)
+        config = self._resolve_config(game_id, pool)
         batch_rng = rng if rng is not None else random.Random()
         rand = batch_rng.random
 
@@ -264,7 +282,7 @@ class GachaSimulator:
         elapsed = time.perf_counter() - t0
 
         return BatchSimSummary(
-            game=game,
+            game_id=game_id,
             pool=pool,
             total_pulls=count,
             elapsed_seconds=elapsed,
@@ -285,30 +303,44 @@ class GachaSimulator:
         )
 
     def print_batch_stats(self, summary: BatchSimSummary) -> None:
-        config = get_pool_config(summary.game, summary.pool)
+        config = self._resolve_config(summary.game_id, summary.pool)
         self.stats.render_batch_stats(config, summary)
 
-    def print_stats(self, game: Game, pool: Pool) -> None:
-        config = get_pool_config(game, pool)
-        state = self.get_state(game, pool)
+    def print_stats(self, game_id: str, pool: Pool) -> None:
+        config = self._resolve_config(game_id, pool)
+        state = self.get_state(game_id, pool)
         self.stats.render_pool_stats(config, state)
 
 
-def run_simulator_cli() -> None:
-    """交互式命令行抽卡模拟器入口。"""
-    sim = GachaSimulator()
-    last_pull_args: Optional[Tuple[Game, Pool, Action]] = None
+def run_simulator_cli(game_id: str) -> None:
+    """针对当前选中游戏的交互式命令行抽卡模拟器入口。"""
+    adapter = get_adapter(game_id)
+    if not adapter.capabilities.simulator:
+        print(f"\n[{adapter.display_name}] 暂不支持抽卡模拟。")
+        return
 
-    print("\n====== 抽卡模拟器 ======")
-    print("参数枚举（用空格分隔，例如：1 1 2）：")
-    print("  游戏: [1] 原神    [2] 蓝原")
-    print("  卡池: [1] 角色池  [2] 武器池  [3] 常驻池(仅原神)")
+    pool_configs = adapter.get_pool_configs()
+    if not pool_configs:
+        print(f"\n[{adapter.display_name}] 暂无可模拟的卡池配置。")
+        return
+
+    sim = GachaSimulator()
+    last_pull_args: Optional[Tuple[Pool, Action]] = None
+    sample_pool = int(pool_configs[0].pool)
+
+    print(f"\n====== 抽卡模拟器 [{adapter.display_name}] ======")
+    print(f"参数枚举（用空格分隔，例如：{sample_pool} 2）：")
+    pools_desc = "  ".join(
+        f"[{int(cfg.pool)}] {POOL_NAMES.get(cfg.pool, cfg.display_name)}"
+        for cfg in pool_configs
+    )
+    print(f"  卡池: {pools_desc}")
     print("  操作: [1] 单抽    [2] 十连    [3] 查看统计报告    [4] 批量模拟")
     print("提示: 直接按回车可重复上次单抽/十连，输入 0 返回上级菜单。\n")
 
     while True:
         try:
-            raw = input("请输入 [游戏 卡池 操作] > ").strip()
+            raw = input("请输入 [卡池 操作] > ").strip()
         except (KeyboardInterrupt, EOFError):
             print("\n已返回。")
             break
@@ -320,34 +352,34 @@ def run_simulator_cli() -> None:
         batch_count_token: Optional[str] = None
         if raw == "":
             if last_pull_args is None:
-                print("请先输入一次抽卡参数，例如：1 1 2")
+                print(f"请先输入一次抽卡参数，例如：{sample_pool} 2")
                 continue
-            game, pool, action = last_pull_args
+            pool, action = last_pull_args
+            config = get_pool_config(game_id, pool)
         else:
             parts = raw.split()
-            if len(parts) not in (3, 4):
-                print("输入格式有误，请输入 3 个数字（如 1 1 2）。")
+            if len(parts) not in (2, 3):
+                print(f"输入格式有误，请输入 2 个数字（如 {sample_pool} 2，批量模拟如 {sample_pool} 4 10w）。")
                 continue
             try:
-                game = Game(int(parts[0]))
-                pool = Pool(int(parts[1]))
-                action = Action(int(parts[2]))
-                config = get_pool_config(game, pool)
+                pool = Pool(int(parts[0]))
+                action = Action(int(parts[1]))
+                config = get_pool_config(game_id, pool)
             except ValueError:
-                print("参数组合有误，请检查游戏、卡池和操作编号。")
+                print("参数组合有误，请检查卡池和操作编号。")
                 continue
 
-            if len(parts) == 4:
+            if len(parts) == 3:
                 if action != Action.BATCH:
-                    print("仅操作 [4] 批量模拟支持在第 4 段直接指定抽数。")
+                    print("仅操作 [4] 批量模拟支持在第 3 段直接指定抽数。")
                     continue
-                batch_count_token = parts[3]
+                batch_count_token = parts[2]
 
             if action in (Action.SINGLE, Action.TEN):
-                last_pull_args = (game, pool, action)
+                last_pull_args = (pool, action)
 
         if action == Action.STATS:
-            sim.print_stats(game, pool)
+            sim.print_stats(game_id, pool)
             continue
 
         if action == Action.BATCH:
@@ -369,15 +401,14 @@ def run_simulator_cli() -> None:
                 continue
 
             print(f"正在模拟 [{config.display_name}] {batch_count:,} 抽，请稍候...")
-            summary = sim.simulate_batch(game, pool, batch_count)
+            summary = sim.simulate_batch(game_id, pool, batch_count)
             sim.print_batch_stats(summary)
             continue
 
-        res = sim.pull(game, pool, PULL_COUNTS[action])
-        game_name = GAME_NAMES[res.game]
+        res = sim.pull(game_id, pool, PULL_COUNTS[action])
         pool_name = POOL_NAMES[res.pool]
         if res.has_gold:
-            print(f"★ 出金了！[{game_name}-{pool_name}]")
+            print(f"★ 出金了！[{adapter.display_name}-{pool_name}]")
             for item in res.gold_records:
                 extra = f" | 结果: {item.outcome_text}" if item.outcome_text else ""
                 if item.radiance:
@@ -387,8 +418,4 @@ def run_simulator_cli() -> None:
                 print(f"   -> 第 {item.step_in_pull} 发出金 | 当前抽中次数: {item.pity_used} 抽{extra}")
             print(f"   （出金后剩余水位: {res.remaining_pity}）\n")
         else:
-            print(f"未出金 [{game_name}-{pool_name}] | 当前水位: {res.remaining_pity}\n")
-
-
-if __name__ == "__main__":
-    run_simulator_cli()
+            print(f"未出金 [{adapter.display_name}-{pool_name}] | 当前水位: {res.remaining_pity}\n")
