@@ -41,6 +41,7 @@ from games.wuwa.fetcher import (
 )
 from games.wuwa.importer import export_wwgf_file, import_wuwa_file
 from games.wuwa.url_finder import (
+    decode_wuwa_log_bytes,
     extract_urls_from_log_file,
     find_wuwa_urls_local,
     normalize_wuwa_url,
@@ -171,6 +172,33 @@ class TestWuwa(unittest.TestCase):
 
             found = find_wuwa_urls_local(custom_dir=tmp)
             self.assertEqual([u for _, u in found], [cn_url, global_url])
+
+            # 验证新版 XOR 混淆 Client.log 自动解密（奇字节 ^ 0xA5，偶字节 ^ 0xEF）
+            plain_payload = f"BOM[2026.05.01] OpenUrl: {cn_url}\n".encode("utf-8")
+            encode_table = bytes((b ^ 0xEF) if (b & 1) else (b ^ 0xA5) for b in range(256))
+            obfuscated = plain_payload[:3] + plain_payload[3:].translate(encode_table)
+            self.assertEqual(decode_wuwa_log_bytes(obfuscated), plain_payload)
+
+            enc_log = Path(tmp) / "Client_xor.log"
+            enc_log.write_bytes(obfuscated)
+            self.assertEqual(extract_urls_from_log_file(enc_log), [cn_url])
+
+            # 验证当 Client.log 不含链接时，自动回退读取 KRSDKWebView/debug.log
+            log_file.write_text("no gacha link here\n", encoding="utf-8")
+            wv_dir = (
+                Path(tmp)
+                / "Client"
+                / "Binaries"
+                / "Win64"
+                / "ThirdParty"
+                / "KrPcSdk_Mainland"
+                / "KRSDKRes"
+                / "KRSDKWebView"
+            )
+            wv_dir.mkdir(parents=True)
+            (wv_dir / "debug.log").write_text(f'load url="{global_url}"\n', encoding="utf-8")
+            found_fallback = find_wuwa_urls_local(custom_dir=tmp)
+            self.assertEqual([u for _, u in found_fallback], [global_url])
 
     def test_fetcher_reverses_api_order_and_merges(self) -> None:
         cn_url = (
