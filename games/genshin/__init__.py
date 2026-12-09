@@ -28,7 +28,7 @@ class GenshinAdapter(GameAdapter):
     game_id = GAME_ID
     display_name = DISPLAY_NAME
     capabilities = GameCapabilities(
-        auto_fetch_windows=True,
+        auto_fetch_platforms=("win32",),
         manual_fetch=True,
         stats_analysis=True,
         calibration=True,
@@ -47,7 +47,7 @@ class GenshinAdapter(GameAdapter):
     def get_pool_configs(self) -> List[PoolConfig]:
         return list(GENSHIN_POOL_CONFIGS)
 
-    def find_urls_windows(self, custom_dir: Optional[str] = None) -> List[Tuple[str, str]]:
+    def find_urls_local(self, custom_dir: Optional[str] = None) -> List[Tuple[str, str]]:
         return find_gacha_urls_windows(custom_data_dir=custom_dir)
 
     def normalize_url(self, raw_url: str) -> Optional[str]:

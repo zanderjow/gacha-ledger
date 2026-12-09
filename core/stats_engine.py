@@ -306,7 +306,8 @@ class GachaStatsEngine:
             pity_status = "命定值 1/1（下金必出定轨）" if state.guaranteed else "命定值 0/1"
             print(f"  保底状态: {pity_status}")
         else:
-            print("  保底状态: 无大小保底（按单金概率评级）")
+            note = config.pity_note or "无大小保底（按单金概率评级）"
+            print(f"  保底状态: {note}")
 
         print("--------------------------------------------------------")
 

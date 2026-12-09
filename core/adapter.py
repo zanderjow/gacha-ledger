@@ -13,13 +13,17 @@ from core.storage import DEFAULT_DATA_DIR, merge_records_by_id
 class GameCapabilities:
     """声明单个游戏适配器支持的业务能力。"""
 
-    auto_fetch_windows: bool = False
+    auto_fetch_platforms: Tuple[str, ...] = ()
     manual_fetch: bool = False
     stats_analysis: bool = False
     calibration: bool = False
     import_external: bool = False
     export_external: bool = False
     simulator: bool = False
+
+    @property
+    def auto_fetch(self) -> bool:
+        return bool(self.auto_fetch_platforms)
 
 
 class GameAdapter(ABC):
@@ -40,8 +44,8 @@ class GameAdapter(ABC):
     def get_pool_configs(self) -> List[PoolConfig]:
         """返回该游戏支持的所有卡池概率曲线配置。"""
 
-    def find_urls_windows(self, custom_dir: Optional[str] = None) -> List[Tuple[str, str]]:
-        raise NotImplementedError(f"{self.display_name} 暂不支持自动读取 Windows 缓存。")
+    def find_urls_local(self, custom_dir: Optional[str] = None) -> List[Tuple[str, str]]:
+        raise NotImplementedError(f"{self.display_name} 暂不支持自动读取本地日志或缓存。")
 
     def normalize_url(self, raw_url: str) -> Optional[str]:
         raise NotImplementedError(f"{self.display_name} 暂不支持链接校验。")
