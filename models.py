@@ -21,6 +21,7 @@ class Action(IntEnum):
     SINGLE = 1  # 单抽 (1抽)
     TEN = 2     # 十连 (10抽)
     STATS = 3   # 查看统计报告
+    BATCH = 4   # 批量模拟（大抽数）
 
 
 GAME_NAMES: Dict[Game, str] = {
@@ -196,3 +197,27 @@ class PullResult:
     @property
     def has_gold(self) -> bool:
         return len(self.gold_records) > 0
+
+
+@dataclass
+class BatchSimSummary:
+    """批量大抽数模拟的轻量聚合结果（O(1) 内存，不保留逐条出金对象）。"""
+
+    game: Game
+    pool: Pool
+    total_pulls: int
+    elapsed_seconds: float
+    remaining_pity: int
+    guaranteed: bool
+    radiance_counter: int
+    gold_count: int
+    up_count: int
+    cost_for_ups: int
+    small_pity_count: int
+    small_win_count: int
+    radiance_count: int
+    min_pity: int
+    max_pity: int
+    max_win_streak: int
+    max_lose_streak: int
+    pity_counts: List[int]

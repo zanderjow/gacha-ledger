@@ -11,7 +11,46 @@ import math
 from collections import defaultdict
 from typing import Dict, List, Optional, Tuple
 
-from models import PoolConfig, PoolState
+from models import BatchSimSummary, Game, Pool, PoolConfig, PoolState
+
+
+# 按各卡池软/硬保底节点划分的水位分布区间（供批量模拟汇总报告使用）
+_POOL_HISTOGRAM_BUCKETS: Dict[Tuple[Game, Pool], List[Tuple[int, int]]] = {
+    (Game.GENSHIN, Pool.CHARACTER): [(1, 10), (11, 30), (31, 50), (51, 73), (74, 80), (81, 90)],
+    (Game.GENSHIN, Pool.STANDARD): [(1, 10), (11, 30), (31, 50), (51, 73), (74, 80), (81, 90)],
+    (Game.GENSHIN, Pool.CHRONICLED): [(1, 10), (11, 30), (31, 50), (51, 73), (74, 80), (81, 90)],
+    (Game.GENSHIN, Pool.WEAPON): [(1, 10), (11, 30), (31, 50), (51, 62), (63, 70), (71, 80)],
+    (Game.AZUR, Pool.CHARACTER): [(1, 10), (11, 30), (31, 50), (51, 70), (71, 80), (81, 90)],
+    (Game.AZUR, Pool.WEAPON): [(1, 10), (11, 30), (31, 50), (51, 60), (61, 70), (71, 80)],
+}
+
+
+def _percentile_from_counts(counts: List[int], total: int, q: float) -> int:
+    """从水位频次数组 O(hard_pity) 计算指定分位数（如 0.25 / 0.5 / 0.75）。"""
+    target = max(1, math.ceil(total * q))
+    acc = 0
+    for pity in range(1, len(counts)):
+        acc += counts[pity]
+        if acc >= target:
+            return pity
+    return len(counts) - 1
+
+
+def _get_histogram_buckets(config: PoolConfig) -> List[Tuple[int, int]]:
+    buckets = _POOL_HISTOGRAM_BUCKETS.get(config.key)
+    if buckets is not None:
+        return buckets
+    hp = config.hard_pity
+    if hp <= 20:
+        return [(1, hp)]
+    step = max(10, hp // 5)
+    result: List[Tuple[int, int]] = []
+    start = 1
+    while start <= hp:
+        end = min(hp, start + step - 1)
+        result.append((start, end))
+        start = end + 1
+    return result
 
 
 class GachaStatsEngine:
@@ -334,5 +373,105 @@ class GachaStatsEngine:
         for idx, h in enumerate(history, start=1):
             bar = self.format_pity_bar(h.pity_used, config.hard_pity)
             print(f"   第 {idx:>2} 金 | {h.pity_used:>2} 抽 [{bar}] {h.label}")
+
+        print("========================================================\n")
+
+    def render_batch_stats(self, config: PoolConfig, summary: BatchSimSummary) -> None:
+        """大抽数批量模拟汇总报告输出（跳过欧非百分位评级，展示分布与极值）。"""
+        expected_gold = self.get_expected_pulls(config)
+
+        print(f"\n================ [{config.display_name}] 批量模拟报告 ================")
+        print(
+            f"  总抽数: {summary.total_pulls:,} 抽   |   耗时: {summary.elapsed_seconds:.2f}s"
+            f"   |   剩余水位: {summary.remaining_pity} / {config.hard_pity} 抽"
+        )
+
+        if config.pity_mechanism == "genshin_char":
+            pity_status = "大保底（下金必UP）" if summary.guaranteed else "小保底"
+            print(f"  结束保底状态: {pity_status}   |   捕获明光计数: {summary.radiance_counter}/3")
+        elif config.pity_mechanism == "genshin_weapon":
+            pity_status = "命定值 1/1（下金必出定轨）" if summary.guaranteed else "命定值 0/1"
+            print(f"  结束保底状态: {pity_status}")
+        else:
+            print("  结束保底状态: 无大小保底")
+
+        print("--------------------------------------------------------")
+
+        if summary.gold_count == 0:
+            print("  总出金数: 0 金")
+            print("========================================================\n")
+            return
+
+        cost_for_golds = summary.total_pulls - summary.remaining_pity
+        avg_gold = cost_for_golds / summary.gold_count
+        gold_rate = (summary.gold_count / summary.total_pulls) * 100
+
+        print(f"  总出金数: {summary.gold_count:,} 金 (综合出金率/含垫抽: {gold_rate:.3f}%)")
+        print(f"  平均每金: {avg_gold:.2f} 抽 (理论期望: {expected_gold:.2f} 抽)")
+
+        if config.pity_mechanism in ("genshin_char", "genshin_weapon"):
+            expected_up = self.get_expected_up_pulls(config) or 0.0
+            expected_wr = self.get_expected_win_rate(config) or 0.0
+
+            if summary.up_count > 0:
+                avg_up = summary.cost_for_ups / summary.up_count
+                avg_up_str = f"{avg_up:.2f} 抽 / 理论期望: {expected_up:.2f} 抽"
+            else:
+                avg_up_str = f"暂无 (理论期望: {expected_up:.2f} 抽)"
+
+            if summary.small_pity_count > 0:
+                win_rate = (summary.small_win_count / summary.small_pity_count) * 100
+                win_rate_str = (
+                    f"{win_rate:.2f}% ({summary.small_win_count:,}/{summary.small_pity_count:,}, "
+                    f"理论: {expected_wr * 100:.1f}%)"
+                )
+            else:
+                win_rate_str = "暂无"
+
+            extra_rad = (
+                f" | 触发捕获明光: {summary.radiance_count:,} 次"
+                if config.pity_mechanism == "genshin_char"
+                else ""
+            )
+            print(f"  目标UP数: {summary.up_count:,} 个 (平均每UP: {avg_up_str})")
+            print(f"  小保底不歪率: {win_rate_str}{extra_rad}")
+
+        p25 = _percentile_from_counts(summary.pity_counts, summary.gold_count, 0.25)
+        p50 = _percentile_from_counts(summary.pity_counts, summary.gold_count, 0.50)
+        p75 = _percentile_from_counts(summary.pity_counts, summary.gold_count, 0.75)
+        early_10 = sum(summary.pity_counts[1 : min(11, len(summary.pity_counts))])
+        early_pct = (early_10 / summary.gold_count) * 100
+
+        print("--------------------------------------------------------")
+        print("  关键分布与极值:")
+        print(
+            f"    中位数: {p50} 抽  |  P25 / P75: {p25} / {p75} 抽  |  "
+            f"最欧 / 最非: {summary.min_pity} / {summary.max_pity} 抽"
+        )
+        print(f"    10抽内提前出金: {early_10:,} 金 ({early_pct:.2f}%)")
+        if config.pity_mechanism in ("genshin_char", "genshin_weapon"):
+            print(
+                f"    最长连不歪: {summary.max_win_streak} 次  |  "
+                f"最长连歪: {summary.max_lose_streak} 次"
+            )
+
+        print("--------------------------------------------------------")
+        print("  出金水位分布:")
+        buckets = _get_histogram_buckets(config)
+        bucket_stats = [
+            (low, high, sum(summary.pity_counts[low : high + 1]))
+            for low, high in buckets
+        ]
+        max_bucket = max((cnt for _, _, cnt in bucket_stats), default=1) or 1
+        max_cnt_width = max(len(f"{cnt:,}") for _, _, cnt in bucket_stats)
+        bar_max_len = 20
+
+        for low, high, cnt in bucket_stats:
+            pct = (cnt / summary.gold_count) * 100
+            bar_len = round(cnt / max_bucket * bar_max_len) if cnt > 0 else 0
+            if cnt > 0 and bar_len == 0:
+                bar_len = 1
+            bar = "█" * bar_len
+            print(f"    {low:02d}~{high:02d} 抽 | {cnt:>{max_cnt_width},} 金 ({pct:5.1f}%) {bar}")
 
         print("========================================================\n")
