@@ -25,7 +25,7 @@ def _select_saved_uid(adapter: GameAdapter) -> Optional[str]:
     if not uids:
         print(f"\n本地暂无 {adapter.display_name} 的抽卡记录（数据目录: {game_dir}）。")
         hints = []
-        if adapter.capabilities.auto_fetch_windows:
+        if adapter.capabilities.auto_fetch:
             hints.append("[1] 自动拉取记录")
         if adapter.capabilities.manual_fetch:
             hints.append("[2] 手动粘贴链接同步")
@@ -93,32 +93,41 @@ def _sync_with_url(adapter: GameAdapter, valid_url: str, incremental: bool = Tru
                 adapter.render_report(account)
 
 
+def _format_platform_names(platforms: tuple) -> str:
+    name_map = {"win32": "Windows", "darwin": "macOS", "linux": "Linux"}
+    labels = [name_map.get(p, p) for p in platforms]
+    if len(labels) == 1:
+        return f"仅 {labels[0]}"
+    return " / ".join(labels)
+
+
 def handle_auto_fetch(adapter: GameAdapter) -> None:
-    if not adapter.capabilities.auto_fetch_windows:
-        print(f"\n[{adapter.display_name}] 暂不支持自动读取游戏缓存。")
+    if not adapter.capabilities.auto_fetch:
+        print(f"\n[{adapter.display_name}] 暂不支持自动读取游戏日志或缓存。")
         return
-    if sys.platform != "win32":
-        print("\n[暂不支持] 自动读取游戏缓存目前仅支持 Windows 端。")
+    if sys.platform not in adapter.capabilities.auto_fetch_platforms:
+        supported = _format_platform_names(adapter.capabilities.auto_fetch_platforms)
+        print(f"\n[暂不支持] {adapter.display_name} 自动读取本地记录目前仅支持 {supported}。")
         print("当前系统请使用菜单 [2] 手动粘贴抽卡链接，或 [5] 导入外部记录文件。")
         return
 
-    print(f"\n--- Windows 自动读取{adapter.display_name}抽卡链接 ---")
+    print(f"\n--- 自动读取{adapter.display_name}本地抽卡链接 ---")
     if adapter.auto_fetch_hint:
         print(f"提示：{adapter.auto_fetch_hint}")
     custom_dir: Optional[str] = None
 
     while True:
         try:
-            candidates = adapter.find_urls_windows(custom_dir=custom_dir)
+            candidates = adapter.find_urls_local(custom_dir=custom_dir)
             break
         except UrlFindError as exc:
             print(f"\n[读取失败] {exc}")
-            retry = input(f"\n是否手动输入{adapter.display_name}游戏目录重试？（直接回车返回主菜单）> ").strip()
+            retry = input(f"\n是否手动输入{adapter.display_name}游戏目录或日志路径重试？（直接回车返回主菜单）> ").strip()
             if not retry:
                 return
             custom_dir = retry
 
-    print(f"在缓存中发现 {len(candidates)} 条候选链接，正在验证最新可用链接...")
+    print(f"发现 {len(candidates)} 条候选链接，正在验证最新可用链接...")
     try:
         source, valid_url = adapter.pick_valid_url(candidates)
         print(f"验证通过！来源: {source}")
@@ -365,8 +374,9 @@ def _print_menu(adapter: GameAdapter) -> None:
     print("\n================== 抽卡记录本地助手 ==================")
     print(f"  当前游戏: {adapter.display_name} ({adapter.game_id})   [输入 g 切换游戏]")
     print("------------------------------------------------------")
-    if caps.auto_fetch_windows:
-        print("  [1] 自动读取游戏缓存并同步抽卡记录（仅 Windows）")
+    if caps.auto_fetch:
+        plat_desc = _format_platform_names(caps.auto_fetch_platforms)
+        print(f"  [1] 自动读取本地日志/缓存并同步抽卡记录（{plat_desc}）")
     if caps.manual_fetch:
         print("  [2] 手动粘贴抽卡链接并同步")
     if caps.stats_analysis:

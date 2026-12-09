@@ -51,6 +51,7 @@ class PoolConfig:
     # "genshin_char"（50%+捕获明光）、"genshin_weapon"（37.5%+1/1定轨）
     pity_mechanism: str = "none"
     histogram_buckets: Optional[Tuple[Tuple[int, int], ...]] = None
+    pity_note: str = ""
 
     @property
     def key(self) -> Tuple[str, Pool]:
