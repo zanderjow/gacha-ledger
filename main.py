@@ -1,87 +1,43 @@
-"""抽卡记录本地同步、统计与模拟助手（跨平台命令行版）。"""
+"""抽卡记录本地同步、统计与模拟助手（跨平台多游戏命令行入口）。"""
 
 import sys
+from pathlib import Path
 from typing import Optional
 
-from analyzer import (
-    group_records_by_pool,
-    list_character_small_pity_wins,
-    list_weapon_golds,
-    print_account_report,
-)
-from calibration import (
-    AccountCalibration,
-    WEAPON_OUTCOME_GUARANTEED,
-    WEAPON_OUTCOME_LOSS_STD,
-    WEAPON_OUTCOME_LOSS_UP,
-    WEAPON_OUTCOME_WIN,
-    load_calibration,
-    reset_calibration,
-    save_calibration,
-)
-from fetcher import (
-    AuthKeyExpiredError,
-    FetchError,
-    _build_api_url,
-    _request_json,
-    fetch_all_pools,
-    pick_valid_url,
-)
-from simulator import run_simulator_cli
-from storage import (
+from core.adapter import GameAdapter, get_adapter, list_adapters
+from core.cli_utils import setup_console_encoding
+from core.errors import AuthKeyExpiredError, FetchError, UrlFindError
+from core.simulator import run_simulator_cli
+from core.storage import (
     DEFAULT_DATA_DIR,
-    get_latest_ids_by_pool,
-    import_uigf_file,
     list_saved_uids,
     load_account_data,
-    merge_and_save,
+    load_last_game_id,
+    merge_and_save_account,
+    save_last_game_id,
 )
-from url_finder import UrlFindError, find_gacha_urls_windows, normalize_gacha_url
+from games import register_builtin_games
 
 
-def _setup_console_encoding() -> None:
-    """尽量避免 Windows 旧版控制台输出中文或进度条字符时乱码。"""
-    for stream in (sys.stdout, sys.stderr):
-        if hasattr(stream, "reconfigure"):
-            try:
-                stream.reconfigure(encoding="utf-8")
-            except Exception:
-                pass
-
-
-def _prompt_int(prompt: str, default: int, min_val: int, max_val: int) -> int:
-    while True:
-        raw = input(f"{prompt} [当前 {default}，直接回车保持] > ").strip()
-        if raw == "":
-            return default
-        if raw.isdigit() and min_val <= int(raw) <= max_val:
-            return int(raw)
-        print(f"请输入 {min_val}~{max_val} 之间的整数。")
-
-
-def _prompt_bool(prompt: str, default: bool) -> bool:
-    hint = "Y/n" if default else "y/N"
-    while True:
-        raw = input(f"{prompt} [{hint}，回车保持] > ").strip().lower()
-        if raw == "":
-            return default
-        if raw in ("y", "yes", "1", "是"):
-            return True
-        if raw in ("n", "no", "0", "否"):
-            return False
-        print("请输入 y 或 n。")
-
-
-def _select_saved_uid() -> Optional[str]:
-    uids = list_saved_uids()
+def _select_saved_uid(adapter: GameAdapter) -> Optional[str]:
+    uids = list_saved_uids(adapter.game_id)
+    game_dir = DEFAULT_DATA_DIR / adapter.game_id
     if not uids:
-        print(f"\n本地暂无保存的抽卡记录（数据目录: {DEFAULT_DATA_DIR}）。")
-        print("请先使用菜单 [1] 拉取记录，或使用 [5] 导入已有的 UIGF JSON 文件。")
+        print(f"\n本地暂无 {adapter.display_name} 的抽卡记录（数据目录: {game_dir}）。")
+        hints = []
+        if adapter.capabilities.auto_fetch_windows:
+            hints.append("[1] 自动拉取记录")
+        if adapter.capabilities.manual_fetch:
+            hints.append("[2] 手动粘贴链接同步")
+        if adapter.capabilities.import_external:
+            hints.append(f"[5] 导入外部 {adapter.import_format_name}")
+        if hints:
+            print("请先使用菜单 " + "、".join(hints) + "。")
         return None
     if len(uids) == 1:
         return uids[0]
 
-    print("\n已保存的账号列表：")
+    print(f"\n[{adapter.display_name}] 已保存的账号列表：")
     for idx, uid in enumerate(uids, start=1):
         print(f"  [{idx}] UID: {uid}")
     choice = input("请选择账号序号（直接回车取消）> ").strip()
@@ -93,87 +49,78 @@ def _select_saved_uid() -> Optional[str]:
     return uids[int(choice) - 1]
 
 
-def _probe_uid(valid_url: str) -> str:
-    """用 1 条轻量请求快速探测当前链接对应的 UID，以便增量拉取前读取本地水位。"""
-    for pool_type in ("301", "200", "302", "500", "100"):
-        probe_url = _build_api_url(valid_url, gacha_type=pool_type, page=1, end_id="0", size=1)
-        try:
-            payload = _request_json(probe_url)
-            items = (payload.get("data") or {}).get("list") or []
-            if items:
-                uid = str(items[0].get("uid", "")).strip()
-                if uid:
-                    return uid
-        except FetchError:
-            break
-    return ""
+def _sync_with_url(adapter: GameAdapter, valid_url: str, incremental: bool = True) -> None:
+    """执行拉取、按游戏合并策略落盘，并询问是否展示分析报告。"""
+    uid = adapter.probe_uid(valid_url)
+    existing_account = load_account_data(adapter.game_id, uid) if (uid and incremental) else None
 
-
-def _sync_with_url(valid_url: str, incremental: bool = True) -> None:
-    """执行拉取、本地 UIGF 合并保存，并询问是否展示分析报告。"""
-    uid = _probe_uid(valid_url)
-    latest_ids = get_latest_ids_by_pool(uid) if (uid and incremental) else {}
-
-    if uid and latest_ids:
+    if uid and existing_account and existing_account.records:
         print(f"检测到本地已有 UID {uid} 的历史记录，将进行增量拉取...")
     elif uid:
-        print(f"识别到账号 UID: {uid}，开始首次全量拉取...")
+        print(f"识别到账号 UID: {uid}，开始全量拉取...")
     else:
         print("开始拉取各卡池抽卡记录...")
 
-    result = fetch_all_pools(
-        base_url=valid_url,
-        latest_ids_by_pool=latest_ids,
+    result = adapter.fetch_records(
+        valid_url=valid_url,
+        existing_account=existing_account,
         incremental=incremental,
         progress_callback=print,
     )
 
     final_uid = result.uid or uid
     if not final_uid:
-        print("\n未拉取到任何抽卡记录（该账号近 1 年可能没有抽卡记录）。")
+        print("\n未拉取到任何抽卡记录（该账号近期可能没有抽卡记录）。")
         return
 
-    saved_path, total_count, added_count = merge_and_save(
+    saved_path, total_count, added_count = merge_and_save_account(
+        game_id=adapter.game_id,
         uid=final_uid,
-        new_records=result.records,
+        incoming=result.records,
+        merge_fn=adapter.merge_records,
         lang=result.lang,
         timezone=result.timezone,
     )
-    print(f"\n保存成功！UID: {final_uid}")
+    print(f"\n保存成功！[{adapter.display_name}] UID: {final_uid}")
     print(f"  文件路径: {saved_path}")
     print(f"  本次新增: {added_count} 条  |  本地累计: {total_count} 条")
 
-    show = input("\n是否立即查看该账号的抽卡统计报告？[Y/n] > ").strip().lower()
-    if show in ("", "y", "yes"):
-        account = load_account_data(final_uid)
-        if account:
-            print_account_report(account, calibration=load_calibration(final_uid))
+    if adapter.capabilities.stats_analysis:
+        show = input("\n是否立即查看该账号的抽卡统计报告？[Y/n] > ").strip().lower()
+        if show in ("", "y", "yes"):
+            account = load_account_data(adapter.game_id, final_uid)
+            if account:
+                adapter.render_report(account)
 
 
-def handle_auto_fetch() -> None:
+def handle_auto_fetch(adapter: GameAdapter) -> None:
+    if not adapter.capabilities.auto_fetch_windows:
+        print(f"\n[{adapter.display_name}] 暂不支持自动读取游戏缓存。")
+        return
     if sys.platform != "win32":
         print("\n[暂不支持] 自动读取游戏缓存目前仅支持 Windows 端。")
-        print("当前系统请使用菜单 [2] 手动粘贴抽卡链接，或 [5] 导入外部 UIGF JSON 文件。")
+        print("当前系统请使用菜单 [2] 手动粘贴抽卡链接，或 [5] 导入外部记录文件。")
         return
 
-    print("\n--- Windows 自动读取原神抽卡链接 ---")
-    print("提示：请确保已在游戏内打开过一次【祈愿 -> 历史记录】。")
+    print(f"\n--- Windows 自动读取{adapter.display_name}抽卡链接 ---")
+    if adapter.auto_fetch_hint:
+        print(f"提示：{adapter.auto_fetch_hint}")
     custom_dir: Optional[str] = None
 
     while True:
         try:
-            candidates = find_gacha_urls_windows(custom_data_dir=custom_dir)
+            candidates = adapter.find_urls_windows(custom_dir=custom_dir)
             break
         except UrlFindError as exc:
             print(f"\n[读取失败] {exc}")
-            retry = input("\n是否手动输入原神游戏目录重试？（直接回车返回主菜单）> ").strip()
+            retry = input(f"\n是否手动输入{adapter.display_name}游戏目录重试？（直接回车返回主菜单）> ").strip()
             if not retry:
                 return
             custom_dir = retry
 
     print(f"在缓存中发现 {len(candidates)} 条候选链接，正在验证最新可用链接...")
     try:
-        source, valid_url = pick_valid_url(candidates)
+        source, valid_url = adapter.pick_valid_url(candidates)
         print(f"验证通过！来源: {source}")
     except (AuthKeyExpiredError, FetchError) as exc:
         print(f"\n[链接验证失败] {exc}")
@@ -183,289 +130,89 @@ def handle_auto_fetch() -> None:
     incremental = mode != "2"
 
     try:
-        _sync_with_url(valid_url, incremental=incremental)
+        _sync_with_url(adapter, valid_url, incremental=incremental)
     except (AuthKeyExpiredError, FetchError) as exc:
         print(f"\n[拉取失败] {exc}")
 
 
-def handle_manual_fetch() -> None:
-    print("\n--- 手动粘贴抽卡链接拉取 ---")
-    raw = input("请粘贴包含 authkey 的 getGachaLog 链接（直接回车取消）> ").strip()
+def handle_manual_fetch(adapter: GameAdapter) -> None:
+    if not adapter.capabilities.manual_fetch:
+        print(f"\n[{adapter.display_name}] 暂不支持手动粘贴链接同步。")
+        return
+
+    print(f"\n--- 手动粘贴{adapter.display_name}抽卡链接拉取 ---")
+    raw = input(adapter.manual_url_hint).strip()
     if not raw:
         return
-    url = normalize_gacha_url(raw)
+    url = adapter.normalize_url(raw)
     if not url:
-        print("链接格式不正确：请确认是包含 getGachaLog 和 authkey 参数的完整链接。")
+        print("链接格式不正确：请检查是否粘贴了完整的抽卡记录链接。")
         return
 
     try:
-        _sync_with_url(url, incremental=True)
+        _sync_with_url(adapter, url, incremental=True)
     except (AuthKeyExpiredError, FetchError) as exc:
         print(f"\n[拉取失败] {exc}")
 
 
-def handle_view_stats() -> None:
-    selected_uid = _select_saved_uid()
+def handle_view_stats(adapter: GameAdapter) -> None:
+    if not adapter.capabilities.stats_analysis:
+        print(f"\n[{adapter.display_name}] 暂不支持真实抽卡记录统计分析。")
+        return
+
+    selected_uid = _select_saved_uid(adapter)
     if not selected_uid:
         return
 
-    account = load_account_data(selected_uid)
+    account = load_account_data(adapter.game_id, selected_uid)
     if not account:
         print(f"读取 UID {selected_uid} 数据失败。")
         return
 
-    cal = load_calibration(selected_uid)
-    print("\n查看范围：[直接回车] 全部卡池  [1] 角色池  [2] 武器池  [3] 常驻池  [4] 集录池")
-    scope_map = {"": "all", "1": "301", "2": "302", "3": "200", "4": "500"}
-    scope = input("请选择 > ").strip()
-    pool_filter = scope_map.get(scope, "all")
-    print_account_report(account, calibration=cal, pool_filter=pool_filter)
+    scopes = adapter.get_view_scopes()
+    pool_filter = "all"
+    if scopes:
+        scope_text = "  ".join(f"[{key}] {label}" for key, label, _ in scopes)
+        print(f"\n查看范围：[直接回车] 全部卡池  {scope_text}")
+        scope_map = {key: code for key, _, code in scopes}
+        scope = input("请选择 > ").strip()
+        pool_filter = scope_map.get(scope, "all")
+
+    adapter.render_report(account, pool_filter=pool_filter)
 
 
-def _calibrate_character_pool(cal: AccountCalibration, records: list) -> None:
-    print("\n--- 角色池校准（起点状态 + 捕获明光标记）---")
-    c = cal.character
-    incremental_only = False
+def handle_calibration(adapter: GameAdapter) -> None:
+    if not adapter.capabilities.calibration:
+        print(f"\n[{adapter.display_name}] 暂不支持手动校准。")
+        return
 
-    if c.configured:
-        all_candidates = list_character_small_pity_wins(
-            records, initial_pity=c.initial_pity, initial_guaranteed=c.initial_guaranteed
-        )
-        last_id_int = int(c.last_reviewed_id) if c.last_reviewed_id.isdigit() else 0
-        pending_count = sum(1 for item in all_candidates if int(item["id"]) > last_id_int)
-        print(f"检测到已有角色池校准配置（新增未确认的小保底不歪出金: {pending_count} 条）。")
-        mode = input("请选择模式：[1] 仅校准新增记录（默认）  [2] 全量重新校准 > ").strip()
-        incremental_only = mode != "2"
-
-    if not incremental_only:
-        print("提示：起点是指本地最早一条记录之前的状态（如果记不清，直接回车按默认值即可）。")
-        c.initial_pity = _prompt_int("1. 本地首抽前已垫水位 (0-89)", c.initial_pity, 0, 89)
-        c.initial_guaranteed = _prompt_bool("2. 本地首抽前是否正处于大保底？", c.initial_guaranteed)
-        c.initial_radiance_counter = _prompt_int(
-            "3. 本地首抽前捕获明光初始计数 (0-3，默认 1)", c.initial_radiance_counter, 0, 3
-        )
-
-    candidates = list_character_small_pity_wins(
-        records, initial_pity=c.initial_pity, initial_guaranteed=c.initial_guaranteed
-    )
-    existing_rad = set(c.radiance_ids)
-
-    if incremental_only:
-        last_id_int = int(c.last_reviewed_id) if c.last_reviewed_id.isdigit() else 0
-        to_review = [item for item in candidates if int(item["id"]) > last_id_int]
-        if not to_review:
-            print("\n暂无新增需要校准的“小保底不歪”出金记录。")
-            return
-        print(f"\n共检测到 {len(to_review)} 条新增“小保底不歪”出金（旧记录与大保底/歪常驻已自动跳过）。")
-        print("请确认每次是否触发了【捕获明光】（输入 s 可跳过剩余条目）：")
-        new_rad_ids = list(c.radiance_ids)
-        reviewed_up_to = c.last_reviewed_id
-        for idx, item in enumerate(to_review, start=1):
-            rec_id = item["id"]
-            raw = input(
-                f"  ({idx}/{len(to_review)}) {item['date']} | {item['name']} ({item['pity_used']}抽) "
-                "是否触发捕获明光？[y/N/s] > "
-            ).strip().lower()
-            if raw == "s":
-                break
-            if raw in ("y", "yes", "1", "是") and rec_id not in existing_rad:
-                new_rad_ids.append(rec_id)
-            reviewed_up_to = rec_id
-        c.radiance_ids = new_rad_ids
-        if reviewed_up_to:
-            c.last_reviewed_id = reviewed_up_to
-    else:
-        if candidates:
-            print(f"\n共筛选出 {len(candidates)} 次“小保底不歪”出金（大保底与歪常驻已自动跳过）。")
-            print("请确认每次是否触发了【捕获明光】（输入 s 可跳过剩余条目）：")
-            new_rad_ids = []
-            reviewed_up_to = ""
-            for idx, item in enumerate(candidates, start=1):
-                rec_id = item["id"]
-                cur_flag = rec_id in existing_rad
-                hint = "Y/n" if cur_flag else "y/N"
-                raw = input(
-                    f"  ({idx}/{len(candidates)}) {item['date']} | {item['name']} ({item['pity_used']}抽) "
-                    f"是否触发捕获明光？[{hint}/s] > "
-                ).strip().lower()
-                if raw == "s":
-                    for rest in candidates[idx - 1 :]:
-                        if rest["id"] in existing_rad:
-                            new_rad_ids.append(rest["id"])
-                    break
-                if raw == "":
-                    if cur_flag:
-                        new_rad_ids.append(rec_id)
-                elif raw in ("y", "yes", "1", "是"):
-                    new_rad_ids.append(rec_id)
-                reviewed_up_to = rec_id
-            c.radiance_ids = new_rad_ids
-            if reviewed_up_to:
-                c.last_reviewed_id = reviewed_up_to
-        else:
-            print("\n当前角色池记录中暂无“小保底不歪”出金，无需标记捕获明光。")
-
-    c.configured = True
-    path = save_calibration(cal)
-    print(f"\n角色池校准已保存！({path})")
-
-
-def _calibrate_weapon_pool(cal: AccountCalibration, records: list) -> None:
-    print("\n--- 武器池校准（起点状态 + 单金定轨结果）---")
-    print("提示：完成校准后，武器池将自动解锁平均每把定轨抽数、定轨不歪率与综合欧非评级。")
-    w = cal.weapon
-    incremental_only = False
-
-    if w.configured:
-        existing_golds = list_weapon_golds(records, initial_pity=w.initial_pity)
-        pending_count = sum(1 for item in existing_golds if item["id"] not in w.gold_outcomes)
-        print(f"检测到已有武器池校准配置（新增未校准的武器出金: {pending_count} 条）。")
-        mode = input("请选择模式：[1] 仅校准新增记录（默认）  [2] 全量重新校准 > ").strip()
-        incremental_only = mode != "2"
-
-    if not incremental_only:
-        w.initial_pity = _prompt_int("1. 本地首抽前已垫水位 (0-79)", w.initial_pity, 0, 79)
-        w.initial_guaranteed = _prompt_bool("2. 本地首抽前是否已满命定值 (1/1)？", w.initial_guaranteed)
-
-    golds = list_weapon_golds(records, initial_pity=w.initial_pity)
-    outcomes = dict(w.gold_outcomes) if incremental_only else {}
-    old_outcomes = dict(w.gold_outcomes)
-
-    if golds:
-        if incremental_only and all(item["id"] in outcomes for item in golds):
-            print("\n暂无新增需要校准的武器出金记录。")
-            return
-
-        if incremental_only:
-            pending_total = sum(1 for item in golds if item["id"] not in outcomes)
-            print(f"\n共检测到 {pending_total} 条新增武器出金（已校准的历史记录已自动继承并推演命定值）：")
-        else:
-            print(f"\n共检测到 {len(golds)} 次武器池出金，按时间顺序逐条确认：")
-
-        guaranteed = w.initial_guaranteed
-        shown_idx = 0
-        total_to_show = sum(1 for item in golds if (not incremental_only or item["id"] not in outcomes))
-
-        for item in golds:
-            rec_id = item["id"]
-            # 增量模式下，已校准过的记录直接沿用并推进 guaranteed 状态
-            if incremental_only and rec_id in outcomes:
-                saved = outcomes[rec_id]
-                if saved in (WEAPON_OUTCOME_LOSS_UP, WEAPON_OUTCOME_LOSS_STD):
-                    guaranteed = True
-                elif saved in (WEAPON_OUTCOME_GUARANTEED, WEAPON_OUTCOME_WIN):
-                    guaranteed = False
-                continue
-
-            shown_idx += 1
-            if guaranteed:
-                print(
-                    f"  ({shown_idx}/{total_to_show}) {item['date']} | {item['name']} ({item['pity_used']}抽) "
-                    "-> 当前命定值 1/1，自动判定为【满定轨必出】"
-                )
-                outcomes[rec_id] = WEAPON_OUTCOME_GUARANTEED
-                guaranteed = False
-                continue
-
-            if item["is_standard"]:
-                print(
-                    f"  ({shown_idx}/{total_to_show}) {item['date']} | {item['name']} ({item['pity_used']}抽) "
-                    "-> 常驻五星，自动判定为【歪常驻（命定值 -> 1/1）】"
-                )
-                outcomes[rec_id] = WEAPON_OUTCOME_LOSS_STD
-                guaranteed = True
-                continue
-
-            prev = old_outcomes.get(rec_id)
-            default_choice = "2" if prev == WEAPON_OUTCOME_LOSS_UP else "1"
-            while True:
-                raw = input(
-                    f"  ({shown_idx}/{total_to_show}) {item['date']} | {item['name']} ({item['pity_used']}抽)\n"
-                    f"      [1] 直出定轨（不歪）  [2] 歪了另一把UP（命定值->1/1）  [默认 {default_choice}] > "
-                ).strip()
-                choice = raw or default_choice
-                if choice == "1":
-                    outcomes[rec_id] = WEAPON_OUTCOME_WIN
-                    break
-                if choice == "2":
-                    outcomes[rec_id] = WEAPON_OUTCOME_LOSS_UP
-                    guaranteed = True
-                    break
-                print("      请输入 1 或 2。")
-        w.gold_outcomes = outcomes
-    else:
-        print("\n当前武器池暂无五星出金记录。")
-
-    w.configured = True
-    path = save_calibration(cal)
-    print(f"\n武器池校准已保存！({path})")
-
-
-def _calibrate_standard_pool(cal: AccountCalibration) -> None:
-    print("\n--- 常驻池校准（起点水位）---")
-    s = cal.standard
-    s.initial_pity = _prompt_int("本地首抽前常驻池已垫水位 (0-89)", s.initial_pity, 0, 89)
-    s.configured = True
-    path = save_calibration(cal)
-    print(f"\n常驻池校准已保存！({path})")
-
-
-def handle_calibration() -> None:
-    selected_uid = _select_saved_uid()
+    selected_uid = _select_saved_uid(adapter)
     if not selected_uid:
         return
-    account = load_account_data(selected_uid)
+    account = load_account_data(adapter.game_id, selected_uid)
     if not account:
         print(f"读取 UID {selected_uid} 数据失败。")
         return
 
-    grouped = group_records_by_pool(account.get("list", []))
-    cal = load_calibration(selected_uid)
-
-    while True:
-        print(f"\n--- 账号 UID {selected_uid} 校准菜单 ---")
-        print(f"  [1] 校准角色池（起点水位/大保底/捕获明光）  [{'已校准' if cal.character.configured else '未校准'}]")
-        print(f"  [2] 校准武器池（起点水位/定轨结果）        [{'已校准' if cal.weapon.configured else '未校准'}]")
-        print(f"  [3] 校准常驻池（起点水位）                 [{'已校准' if cal.standard.configured else '未校准'}]")
-        print("  [4] 查看校准后的最新统计报告")
-        print("  [5] 重置并清除该账号的所有校准数据")
-        print("  [0] 返回主菜单")
-
-        sub = input("请选择 [0-5] > ").strip()
-        if sub == "0" or sub == "":
-            break
-        elif sub == "1":
-            _calibrate_character_pool(cal, grouped.get("301", []))
-        elif sub == "2":
-            _calibrate_weapon_pool(cal, grouped.get("302", []))
-        elif sub == "3":
-            _calibrate_standard_pool(cal)
-        elif sub == "4":
-            print_account_report(account, calibration=cal)
-        elif sub == "5":
-            if _prompt_bool("确认清除该账号的所有校准配置？", False):
-                reset_calibration(selected_uid)
-                cal = load_calibration(selected_uid)
-                print("已清除校准配置（原始 UIGF 抽卡数据不受影响）。")
-        else:
-            print("无效选项，请输入 0-5。")
+    adapter.run_calibration_cli(account)
 
 
-def handle_import_uigf() -> None:
-    print("\n--- 导入外部 UIGF JSON 文件 ---")
-    print("支持提瓦特小助手、胡桃工具箱、寻空等工具导出的 UIGF v2/v3/v4 JSON 文件。")
+def _do_import_external(adapter: GameAdapter) -> None:
+    print(f"\n--- 导入外部 {adapter.import_format_name} 文件 ---")
+    if adapter.import_hint:
+        print(adapter.import_hint)
     file_path = input("请输入 JSON 文件路径（可直接把文件拖入窗口，回车取消）> ").strip()
     if not file_path:
         return
 
     try:
-        results = import_uigf_file(file_path)
+        results = adapter.import_external_file(file_path)
     except Exception as exc:
         print(f"[导入失败] {exc}")
         return
 
     if not results:
-        print("文件中未找到有效的原神抽卡数据。")
+        print(f"文件中未找到有效的{adapter.display_name}抽卡数据。")
         return
 
     for uid, path, total, added in results:
@@ -473,22 +220,190 @@ def handle_import_uigf() -> None:
         print(f"  保存位置: {path}")
 
 
-def main() -> None:
-    _setup_console_encoding()
+def _do_export_external(adapter: GameAdapter) -> None:
+    selected_uid = _select_saved_uid(adapter)
+    if not selected_uid:
+        return
+
+    account = load_account_data(adapter.game_id, selected_uid)
+    if not account:
+        print(f"读取 UID {selected_uid} 数据失败。")
+        return
+
+    default_out = DEFAULT_DATA_DIR / adapter.game_id / f"export_{selected_uid}.json"
+    raw_path = input(f"请输入导出路径 [默认: {default_out}] > ").strip().strip("\"'")
+    out_path = Path(raw_path) if raw_path else default_out
+
+    try:
+        saved = adapter.export_external_file(account, out_path)
+        print(f"\n导出 {adapter.export_format_name} 成功！文件路径: {saved}")
+    except Exception as exc:
+        print(f"[导出失败] {exc}")
+
+
+def handle_external_io(adapter: GameAdapter) -> None:
+    caps = adapter.capabilities
+    if not caps.import_external and not caps.export_external:
+        print(f"\n[{adapter.display_name}] 暂不支持外部记录导入或导出。")
+        return
+    if caps.import_external and not caps.export_external:
+        _do_import_external(adapter)
+        return
+    if caps.export_external and not caps.import_external:
+        _do_export_external(adapter)
+        return
+
+    print(f"\n--- 外部记录导入 / 导出 [{adapter.display_name}] ---")
+    print(f"  [1] 导入外部 {adapter.import_format_name} 文件合并到本地")
+    print(f"  [2] 导出本地记录为 {adapter.export_format_name}")
+    print("  [0] 返回主菜单")
+    sub = input("请选择 [0-2] > ").strip()
+    if sub == "1":
+        _do_import_external(adapter)
+    elif sub == "2":
+        _do_export_external(adapter)
+    elif sub not in ("0", ""):
+        print("无效选项。")
+
+
+def handle_simulator(adapter: GameAdapter) -> None:
+    if not adapter.capabilities.simulator:
+        print(f"\n[{adapter.display_name}] 暂不支持抽卡模拟。")
+        return
+    run_simulator_cli(adapter.game_id)
+
+
+def _capability_tags(adapter: GameAdapter) -> str:
+    caps = adapter.capabilities
+    tags = []
+    if caps.stats_analysis:
+        tags.append("抽卡分析/同步")
+    if caps.simulator:
+        tags.append("抽卡模拟")
+    return "、".join(tags) if tags else "暂无可用功能"
+
+
+def select_startup_game() -> Optional[str]:
+    """启动时展示游戏列表，以上次选择的游戏为默认项（直接回车快速进入）。"""
+    adapters = list_adapters()
+    if len(adapters) == 1:
+        save_last_game_id(adapters[0].game_id)
+        return adapters[0].game_id
+
+    last_game_id = load_last_game_id()
+    default_adapter = next(
+        (a for a in adapters if a.game_id == last_game_id),
+        adapters[0],
+    )
+
+    print("\n================== 抽卡记录本地助手 ==================")
+    print("请选择要使用的游戏：")
+    for idx, adapter in enumerate(adapters, start=1):
+        default_mark = " [默认]" if adapter.game_id == default_adapter.game_id else ""
+        print(f"  [{idx}] {adapter.display_name} ({adapter.game_id}){default_mark}  - {_capability_tags(adapter)}")
+    print("  [0] 退出")
+    print("======================================================")
 
     while True:
-        print("\n================== 抽卡记录本地助手 ==================")
+        try:
+            raw = input(
+                f"请选择游戏序号或 ID [直接回车默认: {default_adapter.display_name}] > "
+            ).strip().lower()
+        except (KeyboardInterrupt, EOFError):
+            print("\n已退出。")
+            return None
+
+        if raw == "0":
+            print("已退出。")
+            return None
+        if raw == "":
+            chosen_id = default_adapter.game_id
+            break
+        if raw.isdigit() and 1 <= int(raw) <= len(adapters):
+            chosen_id = adapters[int(raw) - 1].game_id
+            break
+        matched = next((a.game_id for a in adapters if a.game_id.lower() == raw), None)
+        if matched is not None:
+            chosen_id = matched
+            break
+        print("无效的游戏选择，请重新输入。")
+
+    save_last_game_id(chosen_id)
+    return chosen_id
+
+
+def handle_switch_game(current_game_id: str) -> str:
+    adapters = list_adapters()
+    print("\n--- 切换当前游戏 ---")
+    for idx, adapter in enumerate(adapters, start=1):
+        cur_mark = " (当前)" if adapter.game_id == current_game_id else ""
+        print(f"  [{idx}] {adapter.display_name} ({adapter.game_id}){cur_mark}  - {_capability_tags(adapter)}")
+
+    raw = input("请选择游戏序号或 ID（直接回车保持当前）> ").strip().lower()
+    if not raw:
+        return current_game_id
+    new_game_id: Optional[str] = None
+    if raw.isdigit() and 1 <= int(raw) <= len(adapters):
+        new_game_id = adapters[int(raw) - 1].game_id
+    else:
+        for adapter in adapters:
+            if adapter.game_id.lower() == raw:
+                new_game_id = adapter.game_id
+                break
+
+    if new_game_id is None:
+        print("无效的游戏选择，保持当前游戏。")
+        return current_game_id
+
+    if new_game_id != current_game_id:
+        save_last_game_id(new_game_id)
+    return new_game_id
+
+
+def _print_menu(adapter: GameAdapter) -> None:
+    caps = adapter.capabilities
+    print("\n================== 抽卡记录本地助手 ==================")
+    print(f"  当前游戏: {adapter.display_name} ({adapter.game_id})   [输入 g 切换游戏]")
+    print("------------------------------------------------------")
+    if caps.auto_fetch_windows:
         print("  [1] 自动读取游戏缓存并同步抽卡记录（仅 Windows）")
+    if caps.manual_fetch:
         print("  [2] 手动粘贴抽卡链接并同步")
+    if caps.stats_analysis:
         print("  [3] 查看本地账号抽卡统计与欧非评级报告")
-        print("  [4] 手动校准（捕获明光 / 武器定轨 / 起点水位）")
-        print("  [5] 导入外部 UIGF JSON 文件合并到本地")
-        print("  [6] 启动抽卡模拟器（支持原神/蓝原）")
-        print("  [0] 退出")
-        print("======================================================")
+    if caps.calibration:
+        print(f"  [4] 手动校准（{adapter.calibration_menu_desc}）")
+    if caps.import_external and caps.export_external:
+        print(f"  [5] 导入 / 导出外部记录（{adapter.import_format_name}）")
+    elif caps.import_external:
+        print(f"  [5] 导入外部 {adapter.import_format_name} 文件合并到本地")
+    elif caps.export_external:
+        print(f"  [5] 导出为外部标准格式（{adapter.export_format_name}）")
+    if caps.simulator:
+        print("  [6] 启动抽卡模拟器")
+    print("  [g] 切换当前游戏")
+    print("  [0] 退出")
+    print("======================================================")
+
+
+def main() -> None:
+    setup_console_encoding()
+    register_builtin_games()
+
+    if not list_adapters():
+        print("未注册任何游戏适配器，程序退出。")
+        return
+
+    current_game_id = select_startup_game()
+    if not current_game_id:
+        return
+
+    while True:
+        adapter = get_adapter(current_game_id)
+        _print_menu(adapter)
 
         try:
-            choice = input("请选择操作 [0-6] > ").strip()
+            choice = input("请选择操作 > ").strip().lower()
         except (KeyboardInterrupt, EOFError):
             print("\n已退出。")
             break
@@ -496,20 +411,22 @@ def main() -> None:
         if choice == "0":
             print("已退出。")
             break
+        elif choice == "g":
+            current_game_id = handle_switch_game(current_game_id)
         elif choice == "1":
-            handle_auto_fetch()
+            handle_auto_fetch(adapter)
         elif choice == "2":
-            handle_manual_fetch()
+            handle_manual_fetch(adapter)
         elif choice == "3":
-            handle_view_stats()
+            handle_view_stats(adapter)
         elif choice == "4":
-            handle_calibration()
+            handle_calibration(adapter)
         elif choice == "5":
-            handle_import_uigf()
+            handle_external_io(adapter)
         elif choice == "6":
-            run_simulator_cli()
+            handle_simulator(adapter)
         else:
-            print("无效选项，请输入 0-6。")
+            print("无效选项，请重新选择。")
 
 
 if __name__ == "__main__":

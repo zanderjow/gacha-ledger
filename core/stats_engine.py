@@ -3,7 +3,7 @@
 核心算法：
 - 单金精确 PMF 与惰性离散卷积（<= 15 金精确卷积，超出后切二阶 Edgeworth 展开）；
 - 原神角色池捕获明光的 4 状态马尔可夫链 DP；
-- 原神武器池 1/1 定轨的对数空间二项分布；
+- 通用 50/50 大小保底与原神武器池 1/1 定轨的对数空间二项分布；
 - 由概率模型动态推导理论单金期望与 UP 期望，避免元数据与曲线失步。
 """
 
@@ -11,18 +11,7 @@ import math
 from collections import defaultdict
 from typing import Dict, List, Optional, Tuple
 
-from models import BatchSimSummary, Game, Pool, PoolConfig, PoolState
-
-
-# 按各卡池软/硬保底节点划分的水位分布区间（供批量模拟汇总报告使用）
-_POOL_HISTOGRAM_BUCKETS: Dict[Tuple[Game, Pool], List[Tuple[int, int]]] = {
-    (Game.GENSHIN, Pool.CHARACTER): [(1, 10), (11, 30), (31, 50), (51, 73), (74, 80), (81, 90)],
-    (Game.GENSHIN, Pool.STANDARD): [(1, 10), (11, 30), (31, 50), (51, 73), (74, 80), (81, 90)],
-    (Game.GENSHIN, Pool.CHRONICLED): [(1, 10), (11, 30), (31, 50), (51, 73), (74, 80), (81, 90)],
-    (Game.GENSHIN, Pool.WEAPON): [(1, 10), (11, 30), (31, 50), (51, 62), (63, 70), (71, 80)],
-    (Game.AZUR, Pool.CHARACTER): [(1, 10), (11, 30), (31, 50), (51, 70), (71, 80), (81, 90)],
-    (Game.AZUR, Pool.WEAPON): [(1, 10), (11, 30), (31, 50), (51, 60), (61, 70), (71, 80)],
-}
+from core.models import BatchSimSummary, PoolConfig, PoolState
 
 
 def _percentile_from_counts(counts: List[int], total: int, q: float) -> int:
@@ -37,9 +26,8 @@ def _percentile_from_counts(counts: List[int], total: int, q: float) -> int:
 
 
 def _get_histogram_buckets(config: PoolConfig) -> List[Tuple[int, int]]:
-    buckets = _POOL_HISTOGRAM_BUCKETS.get(config.key)
-    if buckets is not None:
-        return buckets
+    if config.histogram_buckets:
+        return list(config.histogram_buckets)
     hp = config.hard_pity
     if hp <= 20:
         return [(1, hp)]
@@ -108,6 +96,26 @@ class GachaStatsEngine:
         corr = phi * (skew / 6.0 * he2 + kurt / 24.0 * he3 + (skew * skew) / 72.0 * he5)
         return max(0.0, min(1.0, base + corr))
 
+    @staticmethod
+    def _binomial_loss_dist(n_trials: int, p_lose: float) -> Dict[int, float]:
+        """对数空间计算 Binomial(n_trials, p_lose) 分布，避免大组合数溢出。"""
+        log_p = math.log(p_lose)
+        log_q = math.log(1.0 - p_lose)
+        log_n_fact = math.lgamma(n_trials + 1)
+        result: Dict[int, float] = {}
+        for k in range(n_trials + 1):
+            log_prob = (
+                log_n_fact
+                - math.lgamma(k + 1)
+                - math.lgamma(n_trials - k + 1)
+                + k * log_p
+                + (n_trials - k) * log_q
+            )
+            prob = math.exp(log_prob)
+            if prob >= 1e-15:
+                result[k] = prob
+        return result
+
     def get_gold_sum_pmf(self, config: PoolConfig, n_golds: int) -> List[float]:
         """返回 n_golds 金总抽数的精确离散概率分布（带惰性缓存）。"""
         key = config.key
@@ -145,6 +153,8 @@ class GachaStatsEngine:
             return 0.55
         if config.pity_mechanism == "genshin_weapon":
             return 0.375
+        if config.pity_mechanism == "fifty_fifty":
+            return 0.50
         return None
 
     def get_expected_up_pulls(self, config: PoolConfig) -> Optional[float]:
@@ -173,7 +183,11 @@ class GachaStatsEngine:
 
     def calc_loss_dist(self, mechanism: str, n_trials: int) -> Dict[int, float]:
         """计算 n_trials 次小保底中歪掉次数的精确概率分布（带缓存）。"""
-        if n_trials <= 0 or mechanism == "none":
+        if mechanism == "none":
+            return {0: 1.0}
+        if mechanism not in ("genshin_char", "genshin_weapon", "fifty_fifty"):
+            raise ValueError(f"不支持的保底机制: {mechanism}")
+        if n_trials <= 0:
             return {0: 1.0}
 
         cache_key = (mechanism, n_trials)
@@ -207,23 +221,12 @@ class GachaStatsEngine:
             self._loss_dist_cache[cache_key] = result
             return result
 
-        # 原神武器池：每次小保底独立以 62.5% 概率歪掉（对数空间计算二项分布避免溢出）
-        p_lose = 0.625
-        log_p = math.log(p_lose)
-        log_q = math.log(1.0 - p_lose)
-        log_n_fact = math.lgamma(n_trials + 1)
-        result = {}
-        for k in range(n_trials + 1):
-            log_prob = (
-                log_n_fact
-                - math.lgamma(k + 1)
-                - math.lgamma(n_trials - k + 1)
-                + k * log_p
-                + (n_trials - k) * log_q
-            )
-            prob = math.exp(log_prob)
-            if prob >= 1e-15:
-                result[k] = prob
+        if mechanism == "fifty_fifty":
+            result = self._binomial_loss_dist(n_trials, 0.5)
+        else:
+            # 原神武器池：每次小保底独立以 62.5% 概率歪掉
+            result = self._binomial_loss_dist(n_trials, 0.625)
+
         self._loss_dist_cache[cache_key] = result
         return result
 
@@ -296,6 +299,9 @@ class GachaStatsEngine:
                 print(f"  保底状态: {pity_status}   |   捕获明光计数: {state.radiance_counter}/3")
             else:
                 print(f"  保底状态: {pity_status}")
+        elif config.pity_mechanism == "fifty_fifty":
+            pity_status = "大保底（下金必UP）" if state.guaranteed else "小保底"
+            print(f"  保底状态: {pity_status}")
         elif config.pity_mechanism == "genshin_weapon":
             pity_status = "命定值 1/1（下金必出定轨）" if state.guaranteed else "命定值 0/1"
             print(f"  保底状态: {pity_status}")
@@ -321,7 +327,8 @@ class GachaStatsEngine:
         print(f"  平均每金: {avg_gold:.1f} 抽 (理论期望: {expected_gold:.1f} 抽)")
         print(f"  最欧一金: {min_pity} 抽   |   最非一金: {max_pity} 抽")
 
-        if config.pity_mechanism in ("genshin_char", "genshin_weapon"):
+        has_pity_mech = config.pity_mechanism != "none"
+        if has_pity_mech:
             up_indices = [i for i, h in enumerate(history) if h.is_up]
             up_count = len(up_indices)
             small_pities = [h for h in history if h.was_small_pity]
@@ -338,7 +345,7 @@ class GachaStatsEngine:
                 up_beat_pct = self.calc_up_beat_pct(config, up_count, cost_for_ups)
                 luck_str = self.evaluate_luck(up_beat_pct)
                 if state.guaranteed:
-                    pending_name = "大保底" if config.pity_mechanism == "genshin_char" else "满定轨"
+                    pending_name = "满定轨" if config.pity_mechanism == "genshin_weapon" else "大保底"
                     luck_str = f"{luck_str} [不含当前未结算{pending_name}]"
             else:
                 avg_up_str = f"暂无 (理论期望: {expected_up:.1f} 抽)"
@@ -389,6 +396,9 @@ class GachaStatsEngine:
         if config.pity_mechanism == "genshin_char":
             pity_status = "大保底（下金必UP）" if summary.guaranteed else "小保底"
             print(f"  结束保底状态: {pity_status}   |   捕获明光计数: {summary.radiance_counter}/3")
+        elif config.pity_mechanism == "fifty_fifty":
+            pity_status = "大保底（下金必UP）" if summary.guaranteed else "小保底"
+            print(f"  结束保底状态: {pity_status}")
         elif config.pity_mechanism == "genshin_weapon":
             pity_status = "命定值 1/1（下金必出定轨）" if summary.guaranteed else "命定值 0/1"
             print(f"  结束保底状态: {pity_status}")
@@ -409,7 +419,8 @@ class GachaStatsEngine:
         print(f"  总出金数: {summary.gold_count:,} 金 (综合出金率/含垫抽: {gold_rate:.3f}%)")
         print(f"  平均每金: {avg_gold:.2f} 抽 (理论期望: {expected_gold:.2f} 抽)")
 
-        if config.pity_mechanism in ("genshin_char", "genshin_weapon"):
+        has_pity_mech = config.pity_mechanism != "none"
+        if has_pity_mech:
             expected_up = self.get_expected_up_pulls(config) or 0.0
             expected_wr = self.get_expected_win_rate(config) or 0.0
 
@@ -449,7 +460,7 @@ class GachaStatsEngine:
             f"最欧 / 最非: {summary.min_pity} / {summary.max_pity} 抽"
         )
         print(f"    10抽内提前出金: {early_10:,} 金 ({early_pct:.2f}%)")
-        if config.pity_mechanism in ("genshin_char", "genshin_weapon"):
+        if has_pity_mech:
             print(
                 f"    最长连不歪: {summary.max_win_streak} 次  |  "
                 f"最长连歪: {summary.max_lose_streak} 次"
