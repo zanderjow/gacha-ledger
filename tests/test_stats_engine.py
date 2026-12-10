@@ -47,6 +47,7 @@ class TestStatsEngine(unittest.TestCase):
 
         self.assertAlmostEqual(self.engine.get_expected_win_rate(char_cfg), 0.55, places=6)
         self.assertAlmostEqual(self.engine.get_expected_win_rate(weapon_cfg), 0.375, places=6)
+        self.assertAlmostEqual(self.engine.get_expected_win_rate(chr_cfg), 0.50, places=6)
         self.assertIsNone(self.engine.get_expected_win_rate(std_cfg))
 
         self.assertAlmostEqual(
@@ -57,6 +58,11 @@ class TestStatsEngine(unittest.TestCase):
         self.assertAlmostEqual(
             self.engine.get_expected_up_pulls(weapon_cfg),
             e_weapon * 1.625,
+            places=6,
+        )
+        self.assertAlmostEqual(
+            self.engine.get_expected_up_pulls(chr_cfg),
+            e_char * 1.50,
             places=6,
         )
         self.assertIsNone(self.engine.get_expected_up_pulls(std_cfg))
@@ -107,6 +113,7 @@ class TestStatsEngine(unittest.TestCase):
             _make_fifty_fifty_config(),
             get_pool_config("genshin", Pool.CHARACTER),
             get_pool_config("genshin", Pool.WEAPON),
+            get_pool_config("genshin", Pool.CHRONICLED),
         ]
         for cfg in configs:
             state = PoolState(
@@ -150,6 +157,9 @@ class TestStatsEngine(unittest.TestCase):
             self.assertIn(cfg.display_name, out)
             if cfg.pity_mechanism == "fifty_fifty":
                 self.assertNotIn("捕获明光", out)
+            if cfg.pity_mechanism == "genshin_chronicled":
+                self.assertIn("命定值", out)
+                self.assertIn("满定轨", out)
 
 
 if __name__ == "__main__":

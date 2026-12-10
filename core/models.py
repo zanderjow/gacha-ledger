@@ -48,7 +48,8 @@ class PoolConfig:
     hard_pity: int
     rate_fn: Callable[[int], float]
     # 歪/不歪机制类型："none"（无UP或100%不歪）、"fifty_fifty"（50/50大小保底）、
-    # "genshin_char"（50%+捕获明光）、"genshin_weapon"（37.5%+1/1定轨）
+    # "genshin_char"（50%+捕获明光）、"genshin_weapon"（37.5%+1/1定轨）、
+    # "genshin_chronicled"（50%+1/1集录定轨）
     pity_mechanism: str = "none"
     histogram_buckets: Optional[Tuple[Tuple[int, int], ...]] = None
     pity_note: str = ""

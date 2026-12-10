@@ -84,7 +84,7 @@ GENSHIN_POOL_CONFIGS: List[PoolConfig] = [
         display_name="原神 - 集录池",
         hard_pity=90,
         rate_fn=_genshin_char_rate,
-        pity_mechanism="none",
+        pity_mechanism="genshin_chronicled",
         histogram_buckets=_BUCKETS_90,
     ),
 ]

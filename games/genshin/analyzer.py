@@ -7,7 +7,11 @@ from core.models import AccountData, GachaRecord, GoldRecord, Pool, PoolState
 from core.stats_engine import GachaStatsEngine
 from games.genshin.calibration import (
     AccountCalibration,
+    CHRONICLED_OUTCOME_GUARANTEED,
+    CHRONICLED_OUTCOME_LOSS,
+    CHRONICLED_OUTCOME_WIN,
     CharacterCalibration,
+    ChronicledCalibration,
     StandardCalibration,
     WEAPON_OUTCOME_GUARANTEED,
     WEAPON_OUTCOME_LOSS_STD,
@@ -131,6 +135,27 @@ def list_weapon_golds(records: List[GachaRecord], initial_pity: int = 0) -> List
     return golds
 
 
+def list_chronicled_golds(records: List[GachaRecord], initial_pity: int = 0) -> List[Dict[str, Any]]:
+    """按时间顺序列出集录祈愿所有五星出金（供集录定轨校准向导使用）。"""
+    pity = initial_pity
+    golds: List[Dict[str, Any]] = []
+    for rec in records:
+        pity += 1
+        if rec.rank_type != "5":
+            continue
+        name = rec.name or "未知五星"
+        golds.append(
+            {
+                "id": rec.record_id,
+                "name": name,
+                "date": _short_date(rec.time),
+                "pity_used": pity,
+            }
+        )
+        pity = 0
+    return golds
+
+
 def build_character_pool_state(
     records: List[GachaRecord],
     cal: Optional[CharacterCalibration] = None,
@@ -204,15 +229,25 @@ def build_character_pool_state(
     return state
 
 
-def build_weapon_pool_state(
+def _build_epitomized_pool_state(
     records: List[GachaRecord],
-    cal: WeaponCalibration,
+    *,
+    initial_pity: int,
+    initial_guaranteed: bool,
+    gold_outcomes: Dict[str, str],
+    win_outcome: str,
+    loss_outcome: str,
+    guaranteed_outcome: str,
+    loss_tag: str,
+    uncalibrated_tag: str,
+    std_loss_outcome: Optional[str] = None,
+    std_names: Optional[Dict[str, str]] = None,
 ) -> Tuple[PoolState, bool]:
-    """结合武器池定轨校准配置构建 PoolState，返回 (state, 是否所有出金均已完成定轨归属)。"""
+    """结合定轨校准配置构建 PoolState（武器池 / 集录池共用），优先尊重显式标注以支持跨期清零。"""
     state = PoolState(
-        pity=cal.initial_pity,
-        total_pulls=cal.initial_pity,
-        guaranteed=cal.initial_guaranteed,
+        pity=initial_pity,
+        total_pulls=initial_pity,
+        guaranteed=initial_guaranteed,
     )
     all_resolved = True
 
@@ -225,10 +260,11 @@ def build_weapon_pool_state(
         rec_id = rec.record_id
         name = rec.name or "未知五星"
         date_tag = _short_date(rec.time)
-        is_std = name in STANDARD_WEAPON_CANONICAL
-        outcome = cal.gold_outcomes.get(rec_id)
+        is_std = bool(std_names and name in std_names)
+        outcome = gold_outcomes.get(rec_id)
 
-        if state.guaranteed:
+        # 优先尊重显式标注（支持跨期/更换定轨导致的命定值清零）
+        if outcome == guaranteed_outcome:
             record = GoldRecord(
                 pity_used=state.pity,
                 is_up=True,
@@ -236,22 +272,23 @@ def build_weapon_pool_state(
                 label=f"{name} [不歪·满定轨] ({date_tag})",
             )
             state.guaranteed = False
-        elif outcome == WEAPON_OUTCOME_WIN:
+        elif outcome == win_outcome:
             record = GoldRecord(
                 pity_used=state.pity,
                 is_up=True,
                 was_small_pity=True,
                 label=f"{name} [不歪·直出定轨] ({date_tag})",
             )
-        elif outcome == WEAPON_OUTCOME_LOSS_UP:
+            state.guaranteed = False
+        elif outcome == loss_outcome:
             record = GoldRecord(
                 pity_used=state.pity,
                 is_up=False,
                 was_small_pity=True,
-                label=f"{name} [歪·另一把UP] ({date_tag})",
+                label=f"{name} [{loss_tag}] ({date_tag})",
             )
             state.guaranteed = True
-        elif outcome == WEAPON_OUTCOME_LOSS_STD or (outcome is None and is_std):
+        elif std_loss_outcome and outcome == std_loss_outcome:
             record = GoldRecord(
                 pity_used=state.pity,
                 is_up=False,
@@ -259,7 +296,7 @@ def build_weapon_pool_state(
                 label=f"{name} [歪·常驻武器] ({date_tag})",
             )
             state.guaranteed = True
-        elif outcome == WEAPON_OUTCOME_GUARANTEED:
+        elif state.guaranteed:
             record = GoldRecord(
                 pity_used=state.pity,
                 is_up=True,
@@ -267,19 +304,65 @@ def build_weapon_pool_state(
                 label=f"{name} [不歪·满定轨] ({date_tag})",
             )
             state.guaranteed = False
+        elif std_loss_outcome and is_std:
+            record = GoldRecord(
+                pity_used=state.pity,
+                is_up=False,
+                was_small_pity=True,
+                label=f"{name} [歪·常驻武器] ({date_tag})",
+            )
+            state.guaranteed = True
         else:
             all_resolved = False
             record = GoldRecord(
                 pity_used=state.pity,
                 is_up=True,
                 was_small_pity=True,
-                label=f"{name} [限定·未校准] ({date_tag})",
+                label=f"{name} [{uncalibrated_tag}] ({date_tag})",
             )
 
         state.history.append(record)
         state.pity = 0
 
     return state, all_resolved
+
+
+def build_weapon_pool_state(
+    records: List[GachaRecord],
+    cal: WeaponCalibration,
+) -> Tuple[PoolState, bool]:
+    """结合武器池定轨校准配置构建 PoolState，返回 (state, 是否所有出金均已完成定轨归属)。"""
+    return _build_epitomized_pool_state(
+        records,
+        initial_pity=cal.initial_pity,
+        initial_guaranteed=cal.initial_guaranteed,
+        gold_outcomes=cal.gold_outcomes,
+        win_outcome=WEAPON_OUTCOME_WIN,
+        loss_outcome=WEAPON_OUTCOME_LOSS_UP,
+        guaranteed_outcome=WEAPON_OUTCOME_GUARANTEED,
+        loss_tag="歪·另一把UP",
+        uncalibrated_tag="限定·未校准",
+        std_loss_outcome=WEAPON_OUTCOME_LOSS_STD,
+        std_names=STANDARD_WEAPON_CANONICAL,
+    )
+
+
+def build_chronicled_pool_state(
+    records: List[GachaRecord],
+    cal: ChronicledCalibration,
+) -> Tuple[PoolState, bool]:
+    """结合集录池定轨校准配置构建 PoolState，返回 (state, 是否所有出金均已完成定轨归属)。"""
+    return _build_epitomized_pool_state(
+        records,
+        initial_pity=cal.initial_pity,
+        initial_guaranteed=cal.initial_guaranteed,
+        gold_outcomes=cal.gold_outcomes,
+        win_outcome=CHRONICLED_OUTCOME_WIN,
+        loss_outcome=CHRONICLED_OUTCOME_LOSS,
+        guaranteed_outcome=CHRONICLED_OUTCOME_GUARANTEED,
+        loss_tag="歪·非定轨",
+        uncalibrated_tag="集录·未校准",
+    )
 
 
 def _print_weapon_or_chronicled_report(
@@ -318,6 +401,8 @@ def _print_weapon_or_chronicled_report(
     print(f"  总抽数: {total} 抽   |   当前已垫水位: {pity} / {config.hard_pity} 抽")
     if mark_standard_weapon:
         print("  说明: 尚未完成武器定轨校准，当前按单金抽数评级（可在主菜单 [4] 校准以解锁综合评级）。")
+    elif pool_enum == Pool.CHRONICLED:
+        print("  说明: 尚未完成集录定轨校准，当前按单金抽数评级（可在主菜单 [4] 校准以解锁综合评级）。")
     print("--------------------------------------------------------")
 
     if gold_count == 0:
@@ -476,6 +561,8 @@ def print_account_report(
         cal_flags.append("角色池")
     if cal.weapon.configured:
         cal_flags.append("武器池")
+    if cal.chronicled.configured:
+        cal_flags.append("集录池")
     if cal.standard.configured:
         cal_flags.append("常驻池")
     cal_summary = "、".join(cal_flags) if cal_flags else "未校准（可在主菜单 [4] 设置）"
@@ -491,10 +578,11 @@ def print_account_report(
         "301": cal.character.initial_pity,
         "302": cal.weapon.initial_pity,
         "200": cal.standard.initial_pity,
+        "500": cal.chronicled.initial_pity,
     }
     for pool_code in ("301", "302", "200", "500", "100"):
         pool_recs = grouped.get(pool_code, [])
-        if not pool_recs and pool_code in ("500", "100"):
+        if not pool_recs and init_pity_map.get(pool_code, 0) == 0 and pool_code in ("500", "100"):
             continue
         five_stars = sum(1 for r in pool_recs if r.rank_type == "5")
         pity = 0
@@ -562,10 +650,30 @@ def print_account_report(
         print_standard_pool_report(engine, grouped.get("200", []), cal.standard)
 
     # 4. 集录祈愿（500）
-    if pool_filter in ("all", "500") and grouped.get("500"):
-        _print_weapon_or_chronicled_report(
-            engine,
-            title="原神 - 集录祈愿 (500)",
-            records=grouped["500"],
-            pool_enum=Pool.CHRONICLED,
-        )
+    if pool_filter in ("all", "500") and (grouped.get("500") or cal.chronicled.initial_pity > 0):
+        chronicled_recs = grouped.get("500", [])
+        if cal.chronicled.configured:
+            chronicled_cfg = GENSHIN_POOL_CONFIG_MAP[Pool.CHRONICLED]
+            chronicled_state, all_resolved = build_chronicled_pool_state(chronicled_recs, cal.chronicled)
+            if all_resolved:
+                engine.render_pool_stats(
+                    chronicled_cfg,
+                    chronicled_state,
+                    title="原神 - 集录祈愿 (500) [已校准集录定轨]",
+                )
+            else:
+                _print_weapon_or_chronicled_report(
+                    engine,
+                    title="原神 - 集录祈愿 (500) [部分未校准]",
+                    records=chronicled_recs,
+                    pool_enum=Pool.CHRONICLED,
+                    initial_pity=cal.chronicled.initial_pity,
+                )
+        else:
+            _print_weapon_or_chronicled_report(
+                engine,
+                title="原神 - 集录祈愿 (500)",
+                records=chronicled_recs,
+                pool_enum=Pool.CHRONICLED,
+                initial_pity=cal.chronicled.initial_pity,
+            )

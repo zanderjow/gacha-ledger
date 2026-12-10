@@ -11,12 +11,18 @@ from core.models import AccountData, GachaRecord
 from core.storage import load_account_data
 from games.genshin.analyzer import (
     build_character_pool_state,
+    build_chronicled_pool_state,
     build_weapon_pool_state,
     print_account_report,
 )
 from games.genshin.calibration import (
     AccountCalibration,
+    CHRONICLED_OUTCOME_GUARANTEED,
+    CHRONICLED_OUTCOME_LOSS,
+    CHRONICLED_OUTCOME_WIN,
     CharacterCalibration,
+    ChronicledCalibration,
+    WEAPON_OUTCOME_LOSS_STD,
     WEAPON_OUTCOME_LOSS_UP,
     WEAPON_OUTCOME_WIN,
     WeaponCalibration,
@@ -164,17 +170,26 @@ class TestGenshin(unittest.TestCase):
         self.assertTrue(state.history[3].radiance)  # 标记为捕获明光
         self.assertEqual(state.radiance_counter, 1)
 
-        # 武器定轨解析
+        # 武器定轨解析（含跨期命定值清零与歪常驻场景）
         weapon_records = [
             _gs_rec("10", "302", "2025-01-01 10:00:00", "静水流涌之辉", "5", "武器"),
             _gs_rec("11", "302", "2025-02-01 10:00:00", "有乐御簾切", "5", "武器"),
             _gs_rec("12", "302", "2025-03-01 10:00:00", "赦罪", "5", "武器"),
+            _gs_rec("13", "302", "2025-04-01 10:00:00", "狼的末路", "5", "武器"),
+            _gs_rec("14", "302", "2025-06-01 10:00:00", "天空之傲", "5", "武器"),
+            _gs_rec("15", "302", "2025-08-01 10:00:00", "雾切之回光", "5", "武器"),
         ]
         w_cal = WeaponCalibration(
             configured=True,
             gold_outcomes={
                 "10": WEAPON_OUTCOME_WIN,
                 "11": WEAPON_OUTCOME_LOSS_UP,
+                # 12 缺省时由 1/1 命定值自动判定为满定轨必出
+                "13": WEAPON_OUTCOME_LOSS_STD,
+                # 14 跨期清零后歪常驻（不再被强行判成满定轨）
+                "14": WEAPON_OUTCOME_LOSS_STD,
+                # 15 跨期清零后直出定轨
+                "15": WEAPON_OUTCOME_WIN,
             },
         )
         w_state, all_resolved = build_weapon_pool_state(weapon_records, w_cal)
@@ -183,6 +198,43 @@ class TestGenshin(unittest.TestCase):
         self.assertFalse(w_state.history[1].is_up)
         self.assertTrue(w_state.history[2].is_up)     # 满定轨自动判定
         self.assertFalse(w_state.history[2].was_small_pity)
+        self.assertFalse(w_state.history[3].is_up)    # 歪常驻 -> 1/1
+        self.assertFalse(w_state.history[4].is_up)    # 跨期清零后显式歪常驻
+        self.assertTrue(w_state.history[4].was_small_pity)
+        self.assertTrue(w_state.history[5].is_up)     # 跨期清零后显式直出定轨
+        self.assertTrue(w_state.history[5].was_small_pity)
+        self.assertFalse(w_state.guaranteed)
+
+        # 集录定轨解析（含跨期命定值清零场景）
+        chronicled_records = [
+            _gs_rec("30", "500", "2024-03-15 10:00:00", "优菈", "5", "角色"),
+            _gs_rec("31", "500", "2024-03-20 10:00:00", "迪卢克", "5", "角色"),
+            _gs_rec("32", "500", "2024-03-21 10:00:00", "阿贝多", "5", "角色"),
+            _gs_rec("33", "500", "2025-01-22 10:00:00", "七七", "5", "角色"),
+            _gs_rec("34", "500", "2025-06-01 10:00:00", "神里绫华", "5", "角色"),
+        ]
+        ch_cal = ChronicledCalibration(
+            configured=True,
+            gold_outcomes={
+                "30": CHRONICLED_OUTCOME_WIN,
+                "31": CHRONICLED_OUTCOME_LOSS,
+                "32": CHRONICLED_OUTCOME_GUARANTEED,
+                "33": CHRONICLED_OUTCOME_LOSS,
+                # 34 跨期命定值清零后直接直出定轨
+                "34": CHRONICLED_OUTCOME_WIN,
+            },
+        )
+        ch_state, ch_resolved = build_chronicled_pool_state(chronicled_records, ch_cal)
+        self.assertTrue(ch_resolved)
+        self.assertTrue(ch_state.history[0].is_up)
+        self.assertTrue(ch_state.history[0].was_small_pity)
+        self.assertFalse(ch_state.history[1].is_up)
+        self.assertTrue(ch_state.history[2].is_up)
+        self.assertFalse(ch_state.history[2].was_small_pity)  # 满定轨自动判定
+        self.assertFalse(ch_state.history[3].is_up)
+        self.assertTrue(ch_state.history[4].is_up)
+        self.assertTrue(ch_state.history[4].was_small_pity)   # 跨期清零后按显式直出判定
+        self.assertFalse(ch_state.guaranteed)
 
         # 报告输出冒烟
         acc = AccountData(
@@ -190,15 +242,21 @@ class TestGenshin(unittest.TestCase):
             uid="999",
             records=char_records
             + weapon_records
+            + chronicled_records
             + [_gs_rec("20", "200", "2025-01-01 10:00:00", "阿莫斯之弓", "5", "武器")],
         )
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            print_account_report(acc, calibration=AccountCalibration(uid="999", character=cal, weapon=w_cal))
+            print_account_report(
+                acc,
+                calibration=AccountCalibration(uid="999", character=cal, weapon=w_cal, chronicled=ch_cal),
+            )
         out = buf.getvalue()
         self.assertIn("原神账号抽卡总览", out)
         self.assertIn("捕获明光", out)
         self.assertIn("已校准定轨", out)
+        self.assertIn("已校准集录定轨", out)
+        self.assertIn("角色池、武器池、集录池", out)
 
     def test_real_sample_uigf_if_present(self) -> None:
         sample = Path(__file__).resolve().parent.parent / "data" / "uigf_123084955.json"

@@ -146,6 +146,22 @@ class GachaSimulator:
         state.guaranteed = True
         return False, True, False, "歪（常驻五星武器，命定值 1/1）", "歪（常驻武器）"
 
+    @staticmethod
+    def _resolve_genshin_chronicled_gold(
+        state: PoolState,
+        rng: random.Random,
+    ) -> Tuple[bool, bool, bool, str, str]:
+        """推进原神集录祈愿出金状态机（50% 直出定轨 + 1/1 命定值）。"""
+        if state.guaranteed:
+            state.guaranteed = False
+            return True, False, False, "不歪（命定值满 1/1 必出定轨）", "不歪（满定轨）"
+
+        if rng.random() < 0.50:
+            return True, True, False, "不歪（50% 直接出定轨）", "不歪（直出定轨）"
+
+        state.guaranteed = True
+        return False, True, False, "歪（非定轨五星，命定值 1/1）", "歪（非定轨）"
+
     def _resolve_gold(
         self,
         config: PoolConfig,
@@ -158,6 +174,8 @@ class GachaSimulator:
             return self._resolve_fifty_fifty_gold(state, rng)
         if config.pity_mechanism == "genshin_weapon":
             return self._resolve_genshin_weapon_gold(state, rng)
+        if config.pity_mechanism == "genshin_chronicled":
+            return self._resolve_genshin_chronicled_gold(state, rng)
         return True, False, False, "", "五星出金"
 
     def pull(self, game_id: str, pool: Pool, count: int) -> PullResult:

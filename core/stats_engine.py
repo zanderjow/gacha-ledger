@@ -153,7 +153,7 @@ class GachaStatsEngine:
             return 0.55
         if config.pity_mechanism == "genshin_weapon":
             return 0.375
-        if config.pity_mechanism == "fifty_fifty":
+        if config.pity_mechanism in ("fifty_fifty", "genshin_chronicled"):
             return 0.50
         return None
 
@@ -185,7 +185,7 @@ class GachaStatsEngine:
         """计算 n_trials 次小保底中歪掉次数的精确概率分布（带缓存）。"""
         if mechanism == "none":
             return {0: 1.0}
-        if mechanism not in ("genshin_char", "genshin_weapon", "fifty_fifty"):
+        if mechanism not in ("genshin_char", "genshin_weapon", "genshin_chronicled", "fifty_fifty"):
             raise ValueError(f"不支持的保底机制: {mechanism}")
         if n_trials <= 0:
             return {0: 1.0}
@@ -221,7 +221,7 @@ class GachaStatsEngine:
             self._loss_dist_cache[cache_key] = result
             return result
 
-        if mechanism == "fifty_fifty":
+        if mechanism in ("fifty_fifty", "genshin_chronicled"):
             result = self._binomial_loss_dist(n_trials, 0.5)
         else:
             # 原神武器池：每次小保底独立以 62.5% 概率歪掉
@@ -302,7 +302,7 @@ class GachaStatsEngine:
         elif config.pity_mechanism == "fifty_fifty":
             pity_status = "大保底（下金必UP）" if state.guaranteed else "小保底"
             print(f"  保底状态: {pity_status}")
-        elif config.pity_mechanism == "genshin_weapon":
+        elif config.pity_mechanism in ("genshin_weapon", "genshin_chronicled"):
             pity_status = "命定值 1/1（下金必出定轨）" if state.guaranteed else "命定值 0/1"
             print(f"  保底状态: {pity_status}")
         else:
@@ -346,7 +346,11 @@ class GachaStatsEngine:
                 up_beat_pct = self.calc_up_beat_pct(config, up_count, cost_for_ups)
                 luck_str = self.evaluate_luck(up_beat_pct)
                 if state.guaranteed:
-                    pending_name = "满定轨" if config.pity_mechanism == "genshin_weapon" else "大保底"
+                    pending_name = (
+                        "满定轨"
+                        if config.pity_mechanism in ("genshin_weapon", "genshin_chronicled")
+                        else "大保底"
+                    )
                     luck_str = f"{luck_str} [不含当前未结算{pending_name}]"
             else:
                 avg_up_str = f"暂无 (理论期望: {expected_up:.1f} 抽)"
@@ -400,7 +404,7 @@ class GachaStatsEngine:
         elif config.pity_mechanism == "fifty_fifty":
             pity_status = "大保底（下金必UP）" if summary.guaranteed else "小保底"
             print(f"  结束保底状态: {pity_status}")
-        elif config.pity_mechanism == "genshin_weapon":
+        elif config.pity_mechanism in ("genshin_weapon", "genshin_chronicled"):
             pity_status = "命定值 1/1（下金必出定轨）" if summary.guaranteed else "命定值 0/1"
             print(f"  结束保底状态: {pity_status}")
         else:

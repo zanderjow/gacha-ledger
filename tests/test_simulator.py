@@ -52,6 +52,7 @@ class TestSimulator(unittest.TestCase):
         for game_id, pool in (
             ("genshin", Pool.CHARACTER),
             ("genshin", Pool.WEAPON),
+            ("genshin", Pool.CHRONICLED),
             ("genshin", Pool.STANDARD),
             ("azur", Pool.CHARACTER),
             ("azur", Pool.WEAPON),
@@ -77,6 +78,15 @@ class TestSimulator(unittest.TestCase):
         self.assertAlmostEqual(avg_gold, 62.3, delta=2.5)
         gs_win_rate = gs_summary.small_win_count / gs_summary.small_pity_count
         self.assertAlmostEqual(gs_win_rate, 0.55, delta=0.06)
+
+        # 原神集录池 50,000 抽收敛性验证（90抽保底 + 50% 直出定轨 + 1/1 命定值）
+        chr_summary = sim.simulate_batch("genshin", Pool.CHRONICLED, 50_000, rng=random.Random(789))
+        self.assertEqual(chr_summary.total_pulls, 50_000)
+        chr_avg_gold = (50_000 - chr_summary.remaining_pity) / chr_summary.gold_count
+        self.assertAlmostEqual(chr_avg_gold, 62.3, delta=2.5)
+        chr_win_rate = chr_summary.small_win_count / chr_summary.small_pity_count
+        self.assertAlmostEqual(chr_win_rate, 0.50, delta=0.06)
+        self.assertEqual(chr_summary.radiance_count, 0)
 
         # 50/50 池 50,000 抽收敛性验证
         ff_summary = sim.simulate_batch("test_ff", Pool.CHARACTER, 50_000, rng=random.Random(456))

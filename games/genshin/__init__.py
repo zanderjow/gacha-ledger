@@ -41,7 +41,7 @@ class GenshinAdapter(GameAdapter):
     manual_url_hint = "请粘贴包含 authkey 的 getGachaLog 链接（直接回车取消）> "
     import_format_name = "UIGF JSON"
     import_hint = "支持提瓦特小助手、胡桃工具箱、寻空等工具导出的 UIGF v2/v3/v4 JSON 文件。"
-    calibration_menu_desc = "捕获明光 / 武器定轨 / 起点水位"
+    calibration_menu_desc = "捕获明光 / 武器定轨 / 集录定轨 / 起点水位"
     export_format_name = "UIGF v4.0 JSON"
 
     def get_pool_configs(self) -> List[PoolConfig]:
